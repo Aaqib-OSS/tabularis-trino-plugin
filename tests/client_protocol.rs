@@ -476,15 +476,23 @@ fn result_page_503_retry_after_zero_is_rejected_after_budget_expires() {
 
     assert!(started.elapsed() >= Duration::from_secs(30));
     assert!(error.message.contains("HTTP 503"), "{error}");
-    assert!(error.message.contains("result-page retry budget"), "{error}");
+    assert!(
+        error.message.contains("result-page retry budget"),
+        "{error}"
+    );
     assert!(error.message.contains("Retry-After: 0"), "{error}");
 
     let requests = server.finish();
     assert_eq!(requests.len(), 6);
-    assert!(requests[1..5].iter().all(|request| request.starts_with("GET /page ")));
+    assert!(requests[1..5]
+        .iter()
+        .all(|request| request.starts_with("GET /page ")));
     assert!(requests[5].starts_with("DELETE /page "));
     assert_eq!(
-        requests.iter().filter(|request| request.starts_with("GET /page ")).count(),
+        requests
+            .iter()
+            .filter(|request| request.starts_with("GET /page "))
+            .count(),
         4,
         "the expired zero-second Retry-After must not produce a fifth GET"
     );
@@ -511,7 +519,9 @@ fn cancellation_interrupts_a_result_page_retry_after_wait() {
         let (mut page, _) = listener.accept().expect("accept result page");
         assert!(read_request(&mut page).starts_with("GET /page "));
         write_response(&mut page, &result_page_unavailable(Some("20")));
-        listener.set_nonblocking(true).expect("enable request polling");
+        listener
+            .set_nonblocking(true)
+            .expect("enable request polling");
         backoff_tx.send(()).expect("signal result-page backoff");
 
         let mut premature_requests = Vec::new();
@@ -538,7 +548,9 @@ fn cancellation_interrupts_a_result_page_retry_after_wait() {
             thread::sleep(Duration::from_millis(5));
         }
 
-        listener.set_nonblocking(false).expect("restore blocking accept");
+        listener
+            .set_nonblocking(false)
+            .expect("restore blocking accept");
         let (mut cleanup, _) = listener.accept().expect("accept acknowledged cancellation");
         let cleanup_request = read_request(&mut cleanup);
         assert!(cleanup_request.starts_with("DELETE /page "));
@@ -586,7 +598,10 @@ fn cancellation_interrupts_a_result_page_retry_after_wait() {
         .expect("query should stop waiting after cancellation is acknowledged")
         .expect_err("cancelled query must return an error");
 
-    assert!(before_cancellation.is_err(), "query or cleanup completed before cancellation");
+    assert!(
+        before_cancellation.is_err(),
+        "query or cleanup completed before cancellation"
+    );
     assert_eq!(error.code, -32800);
     assert_eq!(error.message, "query cancelled");
     assert!(started.elapsed() < Duration::from_secs(2));
