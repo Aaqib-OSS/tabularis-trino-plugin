@@ -296,9 +296,25 @@ Start and seed the local Trino 483 fixture, which exposes the `memory` and
 `tpch` catalogs:
 
 ```sh
-docker compose -f fixture/docker-compose.yml up -d
-docker exec trino-fixture trino --execute "SELECT 1"
-./fixture/seed.sh
+(
+  if ! docker compose -f fixture/docker-compose.yml up -d; then
+    echo "Could not start the Docker fixture." >&2
+    exit 1
+  fi
+
+  attempt=1
+  until docker exec trino-fixture trino --execute "SELECT 1"; do
+    if [ "$attempt" -ge 30 ]; then
+      echo "Trino did not become ready in time." >&2
+      exit 1
+    fi
+    attempt=$((attempt + 1))
+    sleep 2
+  done
+
+  echo "Warning: seeding drops and recreates fixture tables and a view. Only run this against a disposable fixture."
+  ./fixture/seed.sh
+)
 ```
 
 The fixture maps host port `5432` to container port `8080`. Connect in
@@ -310,7 +326,7 @@ The JSON-RPC fixture checks additionally require Bash, Docker Compose, `curl`,
 Python 3 (`python3`), and Cargo (from the Rust toolchain). Run them with:
 
 ```sh
-./scripts/e2e-fixture-test.sh
+echo "Warning: this reseeds the fixture and drops and recreates fixture tables and a view. Only run it against a disposable fixture."; ./scripts/e2e-fixture-test.sh
 ```
 
 See [MANUAL_TEST_PLAN.md](MANUAL_TEST_PLAN.md) for app checks, including
