@@ -70,6 +70,7 @@ struct MockResponse {
     reason: &'static str,
     body: String,
     headers: Vec<(String, String)>,
+    response_delay: std::time::Duration,
 }
 
 impl MockResponse {
@@ -81,6 +82,7 @@ impl MockResponse {
             reason: "OK",
             body: value.to_string(),
             headers: Vec::new(),
+            response_delay: std::time::Duration::ZERO,
         }
     }
 
@@ -98,7 +100,13 @@ impl MockResponse {
             reason,
             body: body.to_string(),
             headers: Vec::new(),
+            response_delay: std::time::Duration::ZERO,
         }
+    }
+
+    fn with_delay(mut self, delay: std::time::Duration) -> Self {
+        self.response_delay = delay;
+        self
     }
 
     fn with_header(mut self, name: &str, value: &str) -> Self {
@@ -135,6 +143,9 @@ impl MockServer {
                 assert_eq!(method, expected.method);
                 assert_eq!(path, expected.path);
                 requests.push(request);
+                if !expected.response_delay.is_zero() {
+                    thread::sleep(expected.response_delay);
+                }
                 write_response(&mut stream, &expected);
             }
             requests
@@ -337,6 +348,272 @@ fn query_values_preserve_decimals_in_row_fields_with_spacing_and_quoted_names() 
         ])]
     );
     server.finish();
+}
+
+fn result_page_unavailable(retry_after: Option<&str>) -> MockResponse {
+    let response = MockResponse::raw("GET", "/page", 503, "Service Unavailable", "");
+    match retry_after {
+        Some(value) => response.with_header("Retry-After", value),
+        None => response,
+    }
+}
+
+#[test]
+fn result_page_503_waits_until_http_date_retry_after() {
+    use std::time::{Duration, SystemTime};
+
+    let retry_after = httpdate::fmt_http_date(SystemTime::now() + Duration::from_secs(3));
+    let deadline = httpdate::parse_http_date(&retry_after).unwrap();
+    let server = MockServer::start(vec![
+        MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        result_page_unavailable(Some(&retry_after)),
+        MockResponse::json("GET", "/page", json!({"data": [[true]]})),
+    ]);
+
+    let result = server
+        .client()
+        .run_query("SELECT true")
+        .expect("result page is fetched after the advertised HTTP date");
+
+    assert_eq!(result.rows, [json!([true])]);
+    assert!(
+        SystemTime::now() >= deadline,
+        "the retry must not happen before Retry-After"
+    );
+    assert_eq!(server.finish().len(), 3);
+}
+
+#[test]
+fn result_page_503_waits_for_numeric_retry_after_without_clamping() {
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start(vec![
+        MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        result_page_unavailable(Some("3")),
+        MockResponse::json("GET", "/page", json!({"data": [[true]]})),
+    ]);
+    let started = Instant::now();
+    let result = server
+        .client()
+        .run_query("SELECT true")
+        .expect("result page is fetched after the numeric delay");
+
+    assert_eq!(result.rows, [json!([true])]);
+    assert!(
+        started.elapsed() >= Duration::from_secs(3),
+        "the numeric Retry-After must not be shortened"
+    );
+    assert_eq!(server.finish().len(), 3);
+}
+
+#[test]
+fn result_page_503_uses_the_short_fallback_for_missing_or_malformed_retry_after() {
+    use std::time::{Duration, Instant};
+
+    for retry_after in [None, Some("not an HTTP date")] {
+        let server = MockServer::start(vec![
+            MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+            result_page_unavailable(retry_after),
+            MockResponse::json("GET", "/page", json!({"data": [[true]]})),
+        ]);
+        let started = Instant::now();
+        let result = server
+            .client()
+            .run_query("SELECT true")
+            .expect("result page is fetched using the fallback");
+
+        assert_eq!(result.rows, [json!([true])]);
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "an unusable Retry-After must use the short fallback"
+        );
+        assert_eq!(server.finish().len(), 3);
+    }
+}
+
+#[test]
+fn result_page_503_retry_after_over_budget_returns_an_actionable_error() {
+    let server = MockServer::start(vec![
+        MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        result_page_unavailable(Some("31")),
+        MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+    ]);
+
+    let error = server
+        .client()
+        .run_query("SELECT true")
+        .expect_err("an over-budget wait must not trigger another GET");
+
+    assert!(error.message.contains("HTTP 503"), "{error}");
+    assert!(
+        error.message.contains("result-page retry budget"),
+        "{error}"
+    );
+    assert!(error.message.contains("Retry-After: 31"), "{error}");
+    let requests = server.finish();
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].starts_with("GET /page "));
+    assert!(requests[2].starts_with("DELETE /page "));
+}
+
+#[test]
+fn result_page_503_retry_after_zero_is_rejected_after_budget_expires() {
+    use std::time::{Duration, Instant};
+
+    let server = MockServer::start(vec![
+        MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        result_page_unavailable(Some("8")),
+        result_page_unavailable(Some("8")),
+        result_page_unavailable(Some("8")),
+        result_page_unavailable(Some("0")).with_delay(Duration::from_millis(6_200)),
+        MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+    ]);
+    let started = Instant::now();
+    let error = server
+        .client()
+        .run_query("SELECT true")
+        .expect_err("an expired retry deadline must reject even a zero-second delay");
+
+    assert!(started.elapsed() >= Duration::from_secs(30));
+    assert!(error.message.contains("HTTP 503"), "{error}");
+    assert!(
+        error.message.contains("result-page retry budget"),
+        "{error}"
+    );
+    assert!(error.message.contains("Retry-After: 0"), "{error}");
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 6);
+    assert!(requests[1..5]
+        .iter()
+        .all(|request| request.starts_with("GET /page ")));
+    assert!(requests[5].starts_with("DELETE /page "));
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.starts_with("GET /page "))
+            .count(),
+        4,
+        "the expired zero-second Retry-After must not produce a fifth GET"
+    );
+}
+
+#[test]
+fn cancellation_interrupts_a_result_page_retry_after_wait() {
+    use std::io::ErrorKind;
+    use std::time::{Duration, Instant};
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+    let address = listener.local_addr().expect("mock server address");
+    let (backoff_tx, backoff_rx) = mpsc::channel();
+    let (cancel_requested_tx, cancel_requested_rx) = mpsc::channel();
+    let (premature_requests_tx, premature_requests_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut submission, _) = listener.accept().expect("accept submission");
+        assert!(read_request(&mut submission).starts_with("POST /v1/statement "));
+        write_response(
+            &mut submission,
+            &MockResponse::json("POST", "/v1/statement", json!({"nextUri": "/page"})),
+        );
+
+        let (mut page, _) = listener.accept().expect("accept result page");
+        assert!(read_request(&mut page).starts_with("GET /page "));
+        write_response(&mut page, &result_page_unavailable(Some("20")));
+        listener
+            .set_nonblocking(true)
+            .expect("enable request polling");
+        backoff_tx.send(()).expect("signal result-page backoff");
+
+        let mut premature_requests = Vec::new();
+        loop {
+            if cancel_requested_rx.try_recv().is_ok() {
+                break;
+            }
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let request = read_request(&mut stream);
+                    premature_requests.push(request.clone());
+                    if request.starts_with("GET /page ") {
+                        write_response(&mut stream, &result_page_unavailable(Some("20")));
+                    } else {
+                        write_response(
+                            &mut stream,
+                            &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+                        );
+                    }
+                }
+                Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+                Err(error) => panic!("accept request during backoff: {error}"),
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+
+        listener
+            .set_nonblocking(false)
+            .expect("restore blocking accept");
+        let (mut cleanup, _) = listener.accept().expect("accept acknowledged cancellation");
+        let cleanup_request = read_request(&mut cleanup);
+        assert!(cleanup_request.starts_with("DELETE /page "));
+        write_response(
+            &mut cleanup,
+            &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+        );
+        premature_requests_tx
+            .send(premature_requests)
+            .expect("report requests received before cancellation");
+    });
+
+    let mut client = Client::connect(ConnectionParams {
+        driver: Some("trino".into()),
+        host: Some(format!("http://{address}")),
+        port: None,
+        database: Some("memory".into()),
+        username: Some("tester".into()),
+        password: None,
+        ssl_mode: None,
+        ssl_ca: None,
+        ssl_cert: None,
+        ssl_key: None,
+    })
+    .expect("construct Trino client");
+    let cancellation = client.cancellation_handle();
+    let (result_tx, result_rx) = mpsc::channel();
+    let query = thread::spawn(move || {
+        result_tx.send(client.run_query("SELECT true")).unwrap();
+    });
+
+    backoff_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("503 response should enter a within-budget backoff");
+    let before_cancellation = result_rx.recv_timeout(Duration::from_millis(100));
+    cancel_requested_tx
+        .send(())
+        .expect("signal that cancellation is being requested");
+    let started = Instant::now();
+    cancellation
+        .cancel()
+        .expect("DELETE acknowledges cancellation");
+    let error = result_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("query should stop waiting after cancellation is acknowledged")
+        .expect_err("cancelled query must return an error");
+
+    assert!(
+        before_cancellation.is_err(),
+        "query or cleanup completed before cancellation"
+    );
+    assert_eq!(error.code, -32800);
+    assert_eq!(error.message, "query cancelled");
+    assert!(started.elapsed() < Duration::from_secs(2));
+    query.join().unwrap();
+    let premature_requests = premature_requests_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("mock server should report pre-cancellation requests");
+    assert!(
+        premature_requests.is_empty(),
+        "no retry GET or cleanup DELETE should occur before cancellation: {premature_requests:?}"
+    );
+    server.join().unwrap();
 }
 
 #[test]

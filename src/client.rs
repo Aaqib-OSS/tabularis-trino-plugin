@@ -23,6 +23,7 @@ use crate::models::ConnectionParams;
 const DEFAULT_PORT: u16 = 8080;
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
 const RATE_LIMIT_RETRY_BUDGET: Duration = Duration::from_secs(30);
+const RESULT_PAGE_RETRY_BUDGET: Duration = Duration::from_secs(30);
 const DEFAULT_RETRY_DELAY: Duration = Duration::from_millis(100);
 const MAX_TRANSIENT_RETRIES: usize = 5;
 const QUERY_RELEASE_RETRY_BUDGET: Duration = Duration::from_secs(2);
@@ -279,6 +280,14 @@ impl QueryCancellation {
         tokio::select! {
             biased;
             _ = self.cancelled() => Err(SendError::Cancelled),
+            _ = tokio::time::sleep(delay) => Ok(()),
+        }
+    }
+
+    async fn wait_for_result_page_retry(&self, delay: Duration) -> Result<(), SendError> {
+        tokio::select! {
+            biased;
+            _ = self.acknowledged() => Err(SendError::Cancelled),
             _ = tokio::time::sleep(delay) => Ok(()),
         }
     }
@@ -897,6 +906,11 @@ impl Client {
         self.cancellation.cancel()
     }
 
+    #[cfg(test)]
+    pub(crate) fn cancellation_handle(&self) -> QueryCancellation {
+        self.cancellation.clone()
+    }
+
     fn cancelled_error() -> PluginError {
         PluginError {
             code: -32800,
@@ -909,6 +923,13 @@ impl Client {
             "Trino statement outcome is unknown ({reason}). The statement may have executed; \
              it was not automatically resubmitted. Verify the outcome before retrying."
         ))
+    }
+
+    fn result_page_retry_budget_error(retry_after: Option<&str>) -> SendError {
+        SendError::Plugin(PluginError::internal(format!(
+            "Trino returned HTTP 503: Retry-After exceeds the result-page retry budget; try again later (Retry-After: {})",
+            retry_after.unwrap_or("not specified")
+        )))
     }
 
     /// Send a request with the connection's credentials. With external
@@ -963,7 +984,17 @@ impl Client {
         build: &impl Fn() -> RequestBuilder,
     ) -> Result<Response, SendError> {
         let retry_started = Instant::now();
+        let mut result_page_retry_pending = false;
+        let mut result_page_retry_after: Option<String> = None;
         for attempt in 0..=MAX_TRANSIENT_RETRIES {
+            if result_page_retry_pending {
+                if retry_started.elapsed() >= RESULT_PAGE_RETRY_BUDGET {
+                    return Err(Self::result_page_retry_budget_error(
+                        result_page_retry_after.as_deref(),
+                    ));
+                }
+                result_page_retry_pending = false;
+            }
             if kind == RequestKind::Submission && self.cancellation.is_cancelled() {
                 return Err(SendError::Cancelled);
             }
@@ -998,23 +1029,39 @@ impl Client {
                 return Ok(response);
             }
 
+            let is_result_page_503 =
+                kind == RequestKind::ResultPage && status == StatusCode::SERVICE_UNAVAILABLE;
             let retry_after = response
                 .headers()
                 .get(RETRY_AFTER)
-                .and_then(|header| header.to_str().ok());
+                .and_then(|header| header.to_str().ok())
+                .map(str::to_owned);
             let delay = if status == StatusCode::TOO_MANY_REQUESTS {
                 let delay = retry_after
+                    .as_deref()
                     .and_then(|value| retry_after_delay(value, SystemTime::now()))
                     .unwrap_or(DEFAULT_RETRY_DELAY);
                 if delay > RATE_LIMIT_RETRY_BUDGET.saturating_sub(retry_started.elapsed()) {
                     return Err(SendError::Plugin(PluginError::internal(format!(
                         "Trino returned HTTP {status}: retry delay exceeds the automatic retry budget; try again later (Retry-After: {})",
-                        retry_after.unwrap_or("not specified")
+                        retry_after.as_deref().unwrap_or("not specified")
                     ))));
+                }
+                delay
+            } else if is_result_page_503 {
+                let delay = retry_after
+                    .as_deref()
+                    .and_then(|value| retry_after_delay(value, SystemTime::now()))
+                    .unwrap_or(DEFAULT_RETRY_DELAY);
+                let elapsed = retry_started.elapsed();
+                let remaining = RESULT_PAGE_RETRY_BUDGET.saturating_sub(elapsed);
+                if elapsed >= RESULT_PAGE_RETRY_BUDGET || delay > remaining {
+                    return Err(Self::result_page_retry_budget_error(retry_after.as_deref()));
                 }
                 delay
             } else {
                 retry_after
+                    .as_deref()
                     .and_then(|value| value.parse::<u64>().ok())
                     .map(Duration::from_secs)
                     .unwrap_or(DEFAULT_RETRY_DELAY)
@@ -1025,7 +1072,15 @@ impl Client {
                 RequestKind::Submission => {
                     self.cancellation.wait_for_submission_retry(delay).await?
                 }
-                RequestKind::ResultPage => tokio::time::sleep(delay).await,
+                RequestKind::ResultPage => {
+                    self.cancellation.wait_for_result_page_retry(delay).await?
+                }
+            }
+            if is_result_page_503 {
+                // The timer may wake after the deadline if the runtime is busy.
+                // Recheck before the next iteration can issue another GET.
+                result_page_retry_pending = true;
+                result_page_retry_after = retry_after;
             }
         }
 
