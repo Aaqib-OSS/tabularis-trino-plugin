@@ -140,15 +140,15 @@ pub fn list_server_sessions(id: Value, request_params: &Value) -> Value {
         Err(error) => return error_response(id, error.code, &error.message),
     };
 
-    // Keep IDs for siblings that finish during discovery, and include those
-    // that start while the coordinator is processing the listing.
-    let mut current_query_ids = client.active_query_ids();
+    // Observe every sibling query ID active at start or registered during
+    // discovery, including siblings that finish before the final listing page.
+    let discovery = client.begin_session_discovery();
     let result = match client.run_query(LIST_SESSIONS_SQL) {
         Ok(result) => result,
         Err(error) => return error_response(id, error.code, &error.message),
     };
 
-    current_query_ids.extend(client.active_query_ids());
+    let current_query_ids = discovery.finish();
     let observer_id = result.query_id.clone();
     let raw_sessions: Vec<ServerSession> = result
         .rows
