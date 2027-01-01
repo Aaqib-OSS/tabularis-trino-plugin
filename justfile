@@ -43,17 +43,15 @@ build-ui:
 
 [windows]
 build-ui:
-    if (Test-Path ui/package.json) {
-        Write-Host "Building UI extension..."
-        Push-Location ui
-        try {
-            npm install --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            npm run build
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        } finally {
-            Pop-Location
-        }
+    @if (Test-Path ui/package.json) { \
+        Write-Host "Building UI extension..."; \
+        Push-Location ui; \
+        try { \
+            npm install --no-audit --no-fund; \
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            npm run build; \
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        } finally { Pop-Location }; \
     }
 
 # Build + copy binary, manifest and (if present) UI bundle into Tabularis's plugin folder.
@@ -83,15 +81,16 @@ dev-install: build
 
 [windows]
 dev-install: build
-    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item "target\debug\trino-plugin.exe" $dest
-    Copy-Item ".tabularium" $dest
-    if (Test-Path "ui\dist\index.js") {
-        New-Item -ItemType Directory -Force -Path (Join-Path $dest "ui\dist") | Out-Null
-        Copy-Item "ui\dist\index.js" (Join-Path $dest "ui\dist")
-    }
-    Write-Host "Installed to $dest"
+    @$ErrorActionPreference = 'Stop'; \
+    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"; \
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null; \
+    Copy-Item "target\debug\trino-plugin.exe" $dest; \
+    Copy-Item ".tabularium" $dest; \
+    if (Test-Path "ui\dist\index.js") { \
+        New-Item -ItemType Directory -Force -Path (Join-Path $dest "ui\dist") | Out-Null; \
+        Copy-Item "ui\dist\index.js" (Join-Path $dest "ui\dist"); \
+    }; \
+    Write-Host "Installed to $dest"; \
     Write-Host "Restart Tabularis (or toggle the plugin in Settings) to pick up changes."
 
 # Remove the kind-scoped development install. Manage old flat copies in Settings.
@@ -105,5 +104,6 @@ uninstall:
 
 [windows]
 uninstall:
-    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"
-    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+    @$ErrorActionPreference = 'Stop'; \
+    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"; \
+    if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }
