@@ -1150,6 +1150,16 @@ impl Client {
                 PluginError::internal(format!("Trino returned invalid JSON: {err}"))
             }
         })?;
+        if !is_trino_query_page(&page) {
+            return Err(match kind {
+                RequestKind::Submission => {
+                    Self::unknown_submission_outcome("invalid Trino query results page")
+                }
+                RequestKind::ResultPage => PluginError::internal(
+                    "failed while fetching Trino query results: invalid Trino query results page",
+                ),
+            });
+        }
         let error = page.get("error").filter(|value| !value.is_null());
         if error.is_none() {
             self.apply_session_updates(&cleared_sessions, &set_sessions)?;
@@ -1283,6 +1293,57 @@ impl Client {
         }
         Ok(url)
     }
+}
+
+/// Query result fields can be absent or null (for example, an empty poll
+/// before columns are known). Require a recognizable protocol field and
+/// reject malformed values instead of treating them as end of results.
+fn is_trino_query_page(page: &Value) -> bool {
+    let Some(object) = page.as_object() else {
+        return false;
+    };
+    let nonempty_string = |value: &Value| value.as_str().is_some_and(|s| !s.is_empty());
+    let mut recognized = false;
+    for (field, value) in object.iter().filter(|(_, value)| !value.is_null()) {
+        let valid = match field.as_str() {
+            "id" => {
+                if !nonempty_string(value) {
+                    return false;
+                }
+                continue;
+            }
+            "nextUri" | "updateType" => nonempty_string(value),
+            "updateCount" => {
+                value.as_u64().is_some() || value.as_str().is_some_and(|s| s.parse::<u64>().is_ok())
+            }
+            "stats" => {
+                if !value.is_object() {
+                    return false;
+                }
+                recognized |= page.get("id").is_some_and(nonempty_string)
+                    || value.get("state").is_some_and(nonempty_string);
+                continue;
+            }
+            "error" => {
+                value.is_object()
+                    && (value.get("message").is_some_and(Value::is_string)
+                        || value.get("errorName").is_some_and(nonempty_string))
+            }
+            "columns" => value.as_array().is_some_and(|cols| {
+                cols.iter()
+                    .all(|column| column.get("name").is_some_and(Value::is_string))
+            }),
+            "data" => value
+                .as_array()
+                .is_some_and(|rows| rows.iter().all(Value::is_array)),
+            _ => continue,
+        };
+        if !valid {
+            return false;
+        }
+        recognized = true;
+    }
+    recognized
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

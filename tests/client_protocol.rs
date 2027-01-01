@@ -123,6 +123,10 @@ struct MockServer {
 impl MockServer {
     fn start(responses: Vec<MockResponse>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
+        Self::start_on(listener, responses)
+    }
+
+    fn start_on(listener: TcpListener, responses: Vec<MockResponse>) -> Self {
         let address = listener
             .local_addr()
             .expect("mock server address")
@@ -1107,6 +1111,73 @@ fn test_connection_runs_a_query_and_returns_success() {
 
     assert_eq!(response["result"]["success"], true);
     assert_eq!(server.finish().len(), 1);
+}
+
+#[test]
+fn test_connection_rejects_non_trino_200_without_replaying_the_post() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = MockServer::start_on(
+        listener.try_clone().unwrap(),
+        vec![MockResponse::json(
+            "POST",
+            "/v1/statement",
+            json!({"status": "ok"}),
+        )],
+    );
+    let params = json!({"params":{"host":format!("http://{}", server.address)}});
+    let response = query_handler::test_connection(json!(9), &params);
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains("outcome is unknown"), "{message}");
+    assert!(
+        message.contains("invalid Trino query results page"),
+        "{message}"
+    );
+    assert_eq!(server.finish().len(), 1);
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn an_unrelated_result_page_is_not_a_successful_end_of_results() {
+    for valid in [false, true] {
+        let first = MockResponse::json(
+            "POST",
+            "/v1/statement",
+            json!({
+                "id":"q", "columns":[{"name":"n","type":"bigint"}], "data":[[1]],
+                "stats":{"state":"RUNNING"}, "nextUri":"/page1"
+            }),
+        );
+        let empty = MockResponse::json("GET", "/page1", json!({"id":"q", "nextUri":"/page2"}));
+        let terminal = if valid {
+            json!({"id":"q", "data":[[2]], "stats":{"state":"FINISHED"}})
+        } else {
+            json!({"status":"ok"})
+        };
+        let mut responses = vec![first, empty, MockResponse::json("GET", "/page2", terminal)];
+        if !valid {
+            responses.push(MockResponse::raw("DELETE", "/page2", 204, "No Content", ""));
+        }
+        let server = MockServer::start(responses);
+        let params = json!({"params":{"host":format!("http://{}", server.address)},
+            "query":"SELECT 1", "limit": 10});
+        let response = query_handler::execute_query(json!(10), &params);
+        if valid {
+            assert_eq!(response["result"]["rows"], json!([[1], [2]]));
+            assert_eq!(response["result"]["pagination"]["total_rows"], 2);
+        } else {
+            assert!(response.get("result").is_none());
+            let message = response["error"]["message"].as_str().unwrap();
+            assert!(
+                message.contains("failed while fetching Trino query results"),
+                "{message}"
+            );
+        }
+        assert_eq!(server.finish().len(), if valid { 3 } else { 4 });
+    }
 }
 
 #[test]
