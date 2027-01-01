@@ -768,6 +768,26 @@ impl Client {
         }
         let started_at = Instant::now();
         let session_header = self.session_header()?;
+        let schema_header = schema
+            .filter(|schema| !schema.is_empty())
+            .map(|schema| {
+                // Trino 483 reads schema header bytes as ISO-8859-1, not
+                // UTF-8 like the SQL body. Never send a lossy conversion.
+                let bytes = schema
+                    .chars()
+                    .map(|ch| u8::try_from(u32::from(ch)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .ok();
+                bytes
+                    .as_deref()
+                    .and_then(|bytes| reqwest::header::HeaderValue::from_bytes(bytes).ok())
+                    .ok_or_else(|| {
+                        PluginError::invalid_params(
+                            "selected schema cannot be sent in the Trino schema header; clear the schema selection and use fully qualified SQL",
+                        )
+                    })
+            })
+            .transpose()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -799,8 +819,8 @@ impl Client {
                     {
                         request = request.header("X-Trino-Catalog", catalog);
                     }
-                    if let Some(schema) = schema.filter(|value| !value.is_empty()) {
-                        request = request.header("X-Trino-Schema", schema);
+                    if let Some(schema) = &schema_header {
+                        request = request.header("X-Trino-Schema", schema.clone());
                     }
                     if let Some(user) = &self.user {
                         request = request.header("X-Trino-User", user);
