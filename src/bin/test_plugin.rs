@@ -1,8 +1,9 @@
-//! Local REPL that simulates Tabularis JSON-RPC calls.
+//! Local REPL that previews Tabularis JSON-RPC requests without dispatching them.
 //!
 //! Usage: `just repl` or `cargo run --bin test_plugin`
 //!
-//! Type a method name (e.g. `get_tables`) to send a stub request.
+//! Type a method name (e.g. `get_tables`) to preview a request with stub params.
+//! For real dispatch tests, run the plugin via `scripts/rpc-once.py`.
 //! Type `exit` or press Ctrl-D to quit.
 
 use std::io::{self, BufRead, Write};
@@ -27,7 +28,8 @@ fn main() {
             break;
         }
         if cmd == "help" {
-            println!("  Any method name is sent as a JSON-RPC request with stub params.");
+            println!("  Type a method name to preview JSON-RPC with stub params (no dispatch).");
+            println!("  To exercise real dispatch, use scripts/rpc-once.py with trino-plugin.");
             println!("  Examples: test_connection, get_tables, execute_query");
             println!("  Full method list: https://github.com/TabularisDB/tabularis/blob/main/plugins/PLUGIN_GUIDE.md#5-required-methods");
             continue;
@@ -49,13 +51,8 @@ fn main() {
     }
 }
 
-/// In-process simulation: serialize the request and hand it to the main
-/// dispatch loop so we exercise exactly the same code path.
+/// Wrap the request in a preview response without invoking any handler.
 fn simulate(request: &serde_json::Value) -> serde_json::Value {
-    // This binary doesn't share `mod`s with `main.rs`. For simplicity we
-    // shell out via `serde_json::Value::to_string` and expect the user
-    // to run the main binary separately for end-to-end tests. The REPL
-    // here just round-trips the JSON to let you sanity-check method names.
     json!({
         "jsonrpc": "2.0",
         "result": { "echoed": request },
