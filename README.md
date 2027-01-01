@@ -78,8 +78,9 @@ across catalogs.
   values without silent precision loss.
 - **Secure authentication** — Support unauthenticated local development,
   HTTP Basic authentication, JWT/OAuth2 access tokens, and OAuth2 external
-  (browser) authentication, for example with Keycloak. Credentials are only
-  sent over HTTPS.
+  (browser) authentication, for example with Keycloak. Basic authentication
+  requires HTTPS. Token and external authentication require HTTPS except on
+  `localhost` and loopback IPs such as `127.0.0.1` and `::1`.
 - **TLS configuration** — Support SSL modes, a custom CA certificate, an
   optional client certificate/private key pair, and relaxed certificate
   verification (`SSLVerification=CA` or `NONE`) for self-signed deployments.
@@ -152,16 +153,16 @@ https://trino.example.com?externalAuthentication=true&SSLVerification=NONE
 
 | Option | Description |
 | --- | --- |
-| `SSL` | `true` connects over HTTPS when the host has no `https://` scheme. |
+| `SSL` | `true` selects HTTPS for a bare hostname. An explicit URL keeps its scheme, even with `SSL=true`; specify `https://` when TLS is required. SSL mode **Preferred** also selects HTTPS for a bare hostname and does not fall back to HTTP. |
 | `SSLVerification` | `FULL` (default) checks the certificate chain and hostname; `CA` skips the hostname check; `NONE` accepts any certificate. Implies `SSL=true`. Prefer providing a CA certificate over `NONE`. |
 | `externalAuthentication` | `true` enables OAuth2 browser login (Trino `http-server.authentication.type=oauth2`, e.g. Keycloak). On the first request the plugin opens the login page in your default browser and waits for the token. The token is reused for the plugin process lifetime and refreshed when Trino rejects it. Leave the password blank. |
 | `externalAuthenticationTimeout` | Seconds to wait for the browser login. Defaults to `110`, below Tabularis' default 120 second plugin call timeout. |
 | `accessToken` | A JWT/OAuth2 access token sent as `Authorization: Bearer`. The Host field is stored in plain text, so prefer `authentication=token`. |
 | `authentication` | `token` sends the Password field as a bearer access token (stored like a password). `password` and `external` are also accepted. |
 
-Token and external authentication require HTTPS, except for `localhost`
-coordinators. If the browser cannot be opened, the login URL is written to the
-plugin log and included in the timeout error.
+Transport selection is separate from certificate verification, which defaults
+to `FULL`. If the browser cannot be opened for external authentication, the
+login URL is written to the plugin log and included in the timeout error.
 
 ## Installation
 
