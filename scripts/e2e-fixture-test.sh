@@ -260,7 +260,32 @@ else
   fail "Trino session property persistence and cleanup" "$session_result"
 fi
 
-echo "== 4. Typed values through plugin JSON-RPC =="
+echo "== 4. Schema selection and typed values through plugin JSON-RPC =="
+if schema_setup="$(q 'CREATE SCHEMA IF NOT EXISTS memory."café"' && \
+                   q 'CREATE TABLE IF NOT EXISTS memory."café".sample AS SELECT 123 AS n' && \
+                   q 'CREATE SCHEMA IF NOT EXISTS memory."東京"' && \
+                   q 'CREATE TABLE IF NOT EXISTS memory."東京".sample AS SELECT 456 AS n' 2>&1)"; then
+  accented="$(rpc_call execute_query '{"schema":"café","query":"SELECT n FROM sample"}')"
+  ascii="$(rpc_call execute_query '{"schema":"demo","query":"SELECT min(n) FROM many_rows"}')"
+  unsupported="$(rpc_call execute_query '{"schema":"東京","query":"SELECT n FROM sample"}')"
+  qualified="$(rpc_call execute_query '{"query":"SELECT n FROM memory.\"東京\".sample"}')"
+  if python3 - "$accented" "$ascii" "$unsupported" "$qualified" <<'PY'
+import json, sys
+accented, ascii_schema, unsupported, qualified = map(json.loads, sys.argv[1:])
+assert accented["result"]["rows"] == [[123]], accented
+assert ascii_schema["result"]["rows"] == [[1]], ascii_schema
+assert unsupported["error"]["code"] == -32602, unsupported
+assert "fully qualified SQL" in unsupported["error"]["message"], unsupported
+assert qualified["result"]["rows"] == [[456]], qualified
+PY
+  then
+    pass "ASCII/Latin-1 schema selection and fully qualified Unicode SQL"
+  else
+    fail "schema selection" "$accented $ascii $unsupported $qualified"
+  fi
+else
+  fail "schema selection fixture setup" "$schema_setup"
+fi
 typed="$(rpc_call execute_query '{"schema":"demo","query":"SELECT dec_col, big_col, arr_col, map_col, row_col, null_col FROM memory.demo.types_test"}')"
 if printf '%s\n' "$typed" | python3 -c '
 import json, sys

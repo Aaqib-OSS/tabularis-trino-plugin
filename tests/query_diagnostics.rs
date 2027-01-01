@@ -99,6 +99,10 @@ struct Server {
 impl Server {
     fn start(steps: Vec<Step>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        Self::start_on(listener, steps)
+    }
+
+    fn start_on(listener: TcpListener, steps: Vec<Step>) -> Self {
         let address = listener.local_addr().unwrap().to_string();
         let task = thread::spawn(move || {
             for expected in steps {
@@ -637,24 +641,45 @@ fn failure_info_message_is_shown_as_cause_when_different() {
 }
 
 #[test]
-fn error_in_a_later_page_includes_that_pages_query_id() {
-    let server = Server::start(vec![
-        post(json!({"id": QID, "stats": {"state": "RUNNING"}, "nextUri": "/v1/statement/q/1"})),
-        get(
-            1,
-            json!({
-                "id": QID,
-                "error": {"errorName": "EXCEEDED_TIME_LIMIT", "message": "Query exceeded time limit",
-                          "errorCode": 131079, "errorType": "INSUFFICIENT_RESOURCES"}
-            }),
-        ),
-    ]);
-    let err = server.client().run_query("SELECT 1").expect_err("fails");
-    assert!(err.message.contains(QID));
-    assert!(err
-        .message
-        .contains("EXCEEDED_TIME_LIMIT, code 131079, INSUFFICIENT_RESOURCES"));
+fn later_terminal_error_reaches_rpc_without_waiting_for_cleanup() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let server = Server::start_on(
+        listener.try_clone().unwrap(),
+        vec![
+            post(json!({"id": QID, "stats": {"state": "RUNNING"}, "nextUri": "/v1/statement/q/1"})),
+            get(
+                1,
+                json!({
+                    "id": QID,
+                    "error": {"errorName": "DIVISION_BY_ZERO", "message": "Division by zero",
+                              "errorCode": 8, "errorType": "USER_ERROR"}
+                }),
+            ),
+        ],
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    let params = server.rpc_params("SELECT 1 / 0");
+    let worker = thread::spawn(move || {
+        tx.send(query_handler::execute_query(json!(4), &params))
+            .unwrap();
+    });
+    // After the GET, the mock listener stays bound but nobody responds to a
+    // DELETE. The SQL error must arrive promptly without opening that socket.
+    let response = rx
+        .recv_timeout(Duration::from_secs(3))
+        .expect("terminal RPC error must not wait for DELETE");
+    assert_eq!(response["id"], 4);
+    assert_eq!(response["error"]["code"], -32603);
+    let message = response["error"]["message"].as_str().unwrap();
+    assert!(message.contains(QID));
+    assert!(message.contains("DIVISION_BY_ZERO, code 8, USER_ERROR"));
+    worker.join().unwrap();
     server.finish();
+    listener.set_nonblocking(true).unwrap();
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
 }
 
 #[test]

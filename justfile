@@ -17,7 +17,7 @@ release: build-ui
 test:
     cargo test
 
-# Launch the local REPL that simulates Tabularis JSON-RPC calls over stdio.
+# Preview Tabularis JSON-RPC request JSON without dispatching it.
 repl:
     cargo run --bin test_plugin
 
@@ -43,30 +43,30 @@ build-ui:
 
 [windows]
 build-ui:
-    if (Test-Path ui/package.json) {
-        Write-Host "Building UI extension..."
-        Push-Location ui
-        try {
-            npm install --no-audit --no-fund
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            npm run build
-            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-        } finally {
-            Pop-Location
-        }
+    @if (Test-Path ui/package.json) { \
+        Write-Host "Building UI extension..."; \
+        Push-Location ui; \
+        try { \
+            npm install --no-audit --no-fund; \
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+            npm run build; \
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; \
+        } finally { Pop-Location }; \
     }
 
 # Build + copy binary, manifest and (if present) UI bundle into Tabularis's plugin folder.
 [linux]
 dev-install: build
-    mkdir -p ~/.local/share/tabularis/plugins/drivers/trino
-    cp target/debug/trino-plugin ~/.local/share/tabularis/plugins/drivers/trino/
-    cp .tabularium ~/.local/share/tabularis/plugins/drivers/trino/
-    @if [ -f ui/dist/index.js ]; then \
-        mkdir -p ~/.local/share/tabularis/plugins/drivers/trino/ui/dist; \
-        cp ui/dist/index.js ~/.local/share/tabularis/plugins/drivers/trino/ui/dist/; \
-    fi
-    @echo "Installed to ~/.local/share/tabularis/plugins/drivers/trino"
+    @set -e; \
+    case "${XDG_DATA_HOME:-}" in /*) data_home="$XDG_DATA_HOME" ;; *) data_home="$HOME/.local/share" ;; esac; \
+    dest="$data_home/tabularis/plugins/drivers/trino"; \
+    mkdir -p "$dest"; \
+    cp target/debug/trino-plugin .tabularium "$dest/"; \
+    if [ -f ui/dist/index.js ]; then \
+        mkdir -p "$dest/ui/dist"; \
+        cp ui/dist/index.js "$dest/ui/dist/"; \
+    fi; \
+    echo "Installed to $dest"
     @echo "Restart Tabularis (or toggle the plugin in Settings) to pick up changes."
 
 [macos]
@@ -83,21 +83,23 @@ dev-install: build
 
 [windows]
 dev-install: build
-    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"
-    New-Item -ItemType Directory -Force -Path $dest | Out-Null
-    Copy-Item "target\debug\trino-plugin.exe" $dest
-    Copy-Item ".tabularium" $dest
-    if (Test-Path "ui\dist\index.js") {
-        New-Item -ItemType Directory -Force -Path (Join-Path $dest "ui\dist") | Out-Null
-        Copy-Item "ui\dist\index.js" (Join-Path $dest "ui\dist")
-    }
-    Write-Host "Installed to $dest"
+    @$ErrorActionPreference = 'Stop'; \
+    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"; \
+    New-Item -ItemType Directory -Force -Path $dest | Out-Null; \
+    Copy-Item "target\debug\trino-plugin.exe" $dest; \
+    Copy-Item ".tabularium" $dest; \
+    if (Test-Path "ui\dist\index.js") { \
+        New-Item -ItemType Directory -Force -Path (Join-Path $dest "ui\dist") | Out-Null; \
+        Copy-Item "ui\dist\index.js" (Join-Path $dest "ui\dist"); \
+    }; \
+    Write-Host "Installed to $dest"; \
     Write-Host "Restart Tabularis (or toggle the plugin in Settings) to pick up changes."
 
 # Remove the kind-scoped development install. Manage old flat copies in Settings.
 [linux]
 uninstall:
-    rm -rf ~/.local/share/tabularis/plugins/drivers/trino
+    @case "${XDG_DATA_HOME:-}" in /*) data_home="$XDG_DATA_HOME" ;; *) data_home="$HOME/.local/share" ;; esac; \
+    rm -rf -- "$data_home/tabularis/plugins/drivers/trino"
 
 [macos]
 uninstall:
@@ -105,5 +107,6 @@ uninstall:
 
 [windows]
 uninstall:
-    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"
-    if (Test-Path $dest) { Remove-Item -Recurse -Force $dest }
+    @$ErrorActionPreference = 'Stop'; \
+    $dest = Join-Path $env:APPDATA "tabularis\plugins\drivers\trino"; \
+    if (Test-Path $dest) { Remove-Item -LiteralPath $dest -Recurse -Force }

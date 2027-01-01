@@ -247,6 +247,34 @@ fn collects_ordered_pages_even_when_the_first_page_is_empty() {
 }
 
 #[test]
+fn advertises_and_preserves_parametric_datetime_values() {
+    let row = json!([
+        "12:34:56.123456",
+        "2026-04-05 12:34:56.123456",
+        "12:34:56.123456789012 +05:30",
+        "2026-04-05 12:34:56.123456789012 UTC"
+    ]);
+    let server = MockServer::start(vec![MockResponse::json(
+        "POST",
+        "/v1/statement",
+        json!({
+            "columns": [
+                {"name":"t", "type":"time(6)"},
+                {"name":"ts", "type":"timestamp(6)"},
+                {"name":"tz", "type":"time(12) with time zone"},
+                {"name":"tsz", "type":"timestamp(12) with time zone"}
+            ],
+            "data": [row]
+        }),
+    )]);
+    let result = server.client().run_query("SELECT temporal_values").unwrap();
+    assert_eq!(result.rows, [row]);
+    assert!(server.finish()[0]
+        .to_ascii_lowercase()
+        .contains("x-trino-client-capabilities: parametric_datetime\r\n"));
+}
+
+#[test]
 fn query_values_preserve_decimal_and_large_integer_precision_in_nested_types() {
     let body = r#"{
         "columns": [
@@ -1423,6 +1451,57 @@ fn all_columns_batch_matches_individual_column_metadata_and_quotes_schema() {
 }
 
 #[test]
+fn all_columns_batch_rejects_malformed_filters_without_contacting_trino() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    for filter in [
+        json!("orders"),
+        json!(42),
+        json!(null),
+        json!([42]),
+        json!(["orders", 42]),
+    ] {
+        let mut params = batch_metadata_params(&host, "demo");
+        params["tables"] = filter;
+        let response = metadata_handler::get_all_columns_batch(json!(28), &params);
+        assert_eq!(response["id"], 28);
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let mut params = batch_metadata_params(&host, "demo");
+    params["tables"] = json!([]);
+    let response = metadata_handler::get_all_columns_batch(json!(29), &params);
+    assert_eq!(response["result"], json!({}));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn all_columns_batch_distinguishes_multiple_tables_from_an_omitted_filter() {
+    for tables in [Some(json!(["orders", "customers"])), None] {
+        let server = MockServer::start(vec![batch_columns_response(json!([
+            ["orders", "id", "bigint", "NO", null],
+            ["customers", "name", "varchar", "NO", null]
+        ]))]);
+        let mut params = batch_metadata_params(&format!("http://{}", server.address), "demo");
+        let filtered = tables.is_some();
+        if let Some(tables) = tables {
+            params["tables"] = tables;
+        }
+        let response = metadata_handler::get_all_columns_batch(json!(30), &params);
+        assert_eq!(response["result"]["orders"][0]["name"], "id");
+        assert_eq!(response["result"]["customers"][0]["name"], "name");
+        let requests = server.finish();
+        assert_eq!(
+            requests[0].contains("table_name IN ('orders', 'customers')"),
+            filtered
+        );
+    }
+}
+
+#[test]
 fn all_columns_batch_matches_get_columns_exactly() {
     let batch_server = MockServer::start(vec![batch_columns_response(json!([
         ["O'Brien", "amount", "decimal(38, 9)", "NO", null],
@@ -2415,6 +2494,80 @@ fn stdio_stays_responsive_while_cancel_delete_is_pending() {
 
 #[test]
 fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
+    assert_stalled_check_does_not_delay_cancellation(
+        "get_databases",
+        "SHOW CATALOGS",
+        json!([["memory"]]),
+        json!(["memory"]),
+    );
+}
+
+#[test]
+fn connection_health_ping_reports_refused_connections_and_http_errors() {
+    fn ping(host: String) -> Value {
+        let mut plugin = Command::new(env!("CARGO_BIN_EXE_trino-plugin"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = plugin.stdin.take().unwrap();
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0", "id": 1, "method":"ping",
+            "params":{"params":{"host": host}}})
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        let stdout = plugin.stdout.take().unwrap();
+        let reader = thread::spawn(move || {
+            tx.send(BufReader::new(stdout).lines().next().unwrap().unwrap())
+                .unwrap()
+        });
+        let line = rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        drop(input);
+        assert!(plugin.wait().unwrap().success());
+        reader.join().unwrap();
+        serde_json::from_str(&line).unwrap()
+    }
+
+    let socket = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", socket.local_addr().unwrap());
+    drop(socket);
+    assert_eq!(ping(host)["error"]["code"], -32603);
+
+    let server = MockServer::start(vec![MockResponse::raw(
+        "POST",
+        "/v1/statement",
+        500,
+        "Internal Server Error",
+        "unhealthy",
+    )]);
+    let response = ping(format!("http://{}", server.address));
+    assert_eq!(response["error"]["code"], -32603);
+    assert!(response["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("HTTP 500"));
+    assert!(server.finish()[0].ends_with("SELECT 1"));
+}
+
+#[test]
+fn connection_health_ping_does_not_delay_stdio_liveness_or_cancellation() {
+    assert_stalled_check_does_not_delay_cancellation(
+        "ping",
+        "SELECT 1",
+        json!([[1]]),
+        json!({"success": true}),
+    );
+}
+
+fn assert_stalled_check_does_not_delay_cancellation(
+    method: &str,
+    sql: &'static str,
+    rows: Value,
+    expected: Value,
+) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock coordinator");
     let address = listener.local_addr().unwrap().to_string();
     let (page_tx, page_rx) = mpsc::channel();
@@ -2437,7 +2590,7 @@ fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
         page_tx.send(()).unwrap();
 
         let (mut metadata, _) = listener.accept().unwrap();
-        assert!(read_request(&mut metadata).ends_with("SHOW CATALOGS"));
+        assert!(read_request(&mut metadata).ends_with(sql));
         metadata_tx.send(()).unwrap();
         let (mut cancel, _) = listener.accept().unwrap();
         assert!(read_request(&mut cancel).starts_with("DELETE /page "));
@@ -2448,11 +2601,11 @@ fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
         );
         release_rx
             .recv_timeout(timeout)
-            .expect("test releases catalog lookup");
+            .expect("test releases coordinator lookup");
         drop(page);
         write_response(
             &mut metadata,
-            &MockResponse::json("POST", "/v1/statement", json!({"data": [["memory"]]})),
+            &MockResponse::json("POST", "/v1/statement", json!({"data": rows})),
         );
     });
 
@@ -2487,13 +2640,13 @@ fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
     writeln!(
         stdin,
         "{}",
-        json!({"jsonrpc": "2.0", "id": 2, "method": "get_databases",
+        json!({"jsonrpc": "2.0", "id": 2, "method": method,
         "params": {"params": connection}})
     )
     .unwrap();
     metadata_rx
         .recv_timeout(timeout)
-        .expect("catalog request is pending");
+        .expect("coordinator request is pending");
     writeln!(
         stdin,
         "{}",
@@ -2523,7 +2676,7 @@ fn metadata_does_not_delay_stdio_ping_or_query_cancellation() {
     release_tx.send(()).unwrap();
     assert_eq!(
         response_rx.recv_timeout(timeout).unwrap(),
-        json!({"jsonrpc": "2.0", "id": 2, "result": ["memory"]})
+        json!({"jsonrpc": "2.0", "id": 2, "result": expected})
     );
 
     drop(stdin);

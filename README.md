@@ -62,15 +62,15 @@ across catalogs.
 - **Complete results** — Follow Trino's result-page links and preserve row
   order, including when a response page contains no rows. Support requested
   result limits and offsets.
-- **Bounded paging** — A grid page keeps only its own rows. The plugin stops
-  reading once one row past the page shows that more rows exist, then releases
-  the rest of the Trino query, so opening the first 100 rows of a large result
-  does not download or buffer the whole result. Each page re-runs the SQL; the
-  total row count is reported only when Trino finished within the rows read.
-  Write statements always run to completion.
+- **Bounded paging** — Each grid page re-runs the SQL and retains only its
+  requested rows. The plugin decodes complete Trino HTTP pages, which need not
+  align with grid pages. Once an extra row proves there are more results, the
+  plugin can skip later HTTP requests. The total is known if the plugin reads
+  the terminal HTTP page; otherwise it is unknown. Write statements always
+  run to completion.
 - **Cancellation** — Send cancellation to Trino through its client protocol
   when Tabularis cancels a running query.
-- **Query diagnostics** — Return Trino's query ID, final state, states observed
+- **Query diagnostics** — Return Trino's query ID, last observed state, states observed
   while collecting pages, client elapsed time, and selected Trino timing/split
   statistics. Trino errors include the query ID, error code/type, and SQL
   location when the coordinator provides them.
@@ -78,8 +78,9 @@ across catalogs.
   values without silent precision loss.
 - **Secure authentication** — Support unauthenticated local development,
   HTTP Basic authentication, JWT/OAuth2 access tokens, and OAuth2 external
-  (browser) authentication, for example with Keycloak. Credentials are only
-  sent over HTTPS.
+  (browser) authentication, for example with Keycloak. Basic authentication
+  requires HTTPS. Token and external authentication require HTTPS except on
+  `localhost` and loopback IPs such as `127.0.0.1` and `::1`.
 - **TLS configuration** — Support SSL modes, a custom CA certificate, an
   optional client certificate/private key pair, and relaxed certificate
   verification (`SSLVerification=CA` or `NONE`) for self-signed deployments.
@@ -99,8 +100,11 @@ schemas through Tabularis, use fully qualified names where needed, and do not
 rely on multi-query transaction or prepared-statement state persisting between
 plugin calls.
 
-This plugin is read-only. Grid editing, CRUD, DDL actions, and Visual
-EXPLAIN are not supported. Presto compatibility has not been evaluated.
+The plugin does not expose grid editing, table-management (DDL) actions,
+or Visual EXPLAIN in Tabularis. It still submits editor and notebook SQL to
+Trino, including statements that modify data or schema if the connected user
+has permission. Use Trino access controls to enforce read-only access.
+Presto compatibility has not been evaluated.
 
 ## Screenshots
 
@@ -118,7 +122,7 @@ The connection screenshot uses a local test account; the password is masked.
 
 | Tabularis field | Description |
 | --- | --- |
-| Host | Trino coordinator hostname or URL. Use an `https://` URL for HTTPS. A path in the URL, such as `https://gateway.example.com/trino`, is kept as the prefix of the coordinator endpoints, with or without a trailing slash. Append [connection options](#connection-options) as a query string. |
+| Host | Trino coordinator hostname or URL. Use an `https://` URL for HTTPS. A URL path such as `/trino` prefixes the initial statement submission (`POST /trino/v1/statement`), with or without a trailing slash. Append [connection options](#connection-options) as a query string. |
 | Port | Coordinator port. A port written in the Host URL takes precedence; otherwise the plugin uses this field. An explicit port must be an integer from `0` to `65535`, even when the Host URL has a port. For a bare hostname the default is `8080`; a URL with neither port specified uses its scheme default (`80` or `443`). Set `5432` for the local fixture, or the configured HTTPS port (often `443` or `8443`) for a TLS deployment. |
 | Database name | Default Trino catalog. Enable multiple database browsing to browse additional catalogs. |
 | Username | Trino user. For unauthenticated connections, a blank Username defaults to `tabularis`. With token or external authentication, leave it blank to use the user from the token. |
@@ -126,6 +130,12 @@ The connection screenshot uses a local test account; the password is masked.
 | SSL mode | Disabled, Preferred, Required, Verify CA, or Verify Identity. |
 | CA certificate | Optional PEM content or a path to a PEM file. |
 | Client certificate/key | Optional PEM content or file paths. Provide both when mutual TLS is required. |
+
+Subsequent result-page requests and cancellation follow the coordinator's
+same-origin `nextUri` URLs. A root-relative link such as `/v1/statement/...`
+is resolved from the origin root, not under the configured `/trino` prefix.
+If the proxy serves Trino only under that prefix, configure it to preserve or
+rewrite these links so clients can reach them through the proxy.
 
 The connection-string field is not used. Configure the coordinator and catalog
 through the standard connection fields.
@@ -147,21 +157,25 @@ Trino-specific options are appended to the Host field as a query string, using
 the Trino JDBC driver's property names:
 
 ```text
-https://trino.example.com?externalAuthentication=true&SSLVerification=NONE
+https://trino.example.com?externalAuthentication=true
 ```
+
+For a coordinator using a private CA, provide its PEM in the **CA certificate**
+field and leave full verification enabled. Use `SSLVerification=NONE` only
+for disposable local testing; it disables server certificate verification.
 
 | Option | Description |
 | --- | --- |
-| `SSL` | `true` connects over HTTPS when the host has no `https://` scheme. |
+| `SSL` | `true` selects HTTPS for a bare hostname. An explicit URL keeps its scheme, even with `SSL=true`; specify `https://` when TLS is required. SSL mode **Preferred** also selects HTTPS for a bare hostname and does not fall back to HTTP. |
 | `SSLVerification` | `FULL` (default) checks the certificate chain and hostname; `CA` skips the hostname check; `NONE` accepts any certificate. Implies `SSL=true`. Prefer providing a CA certificate over `NONE`. |
 | `externalAuthentication` | `true` enables OAuth2 browser login (Trino `http-server.authentication.type=oauth2`, e.g. Keycloak). On the first request the plugin opens the login page in your default browser and waits for the token. The token is reused for the plugin process lifetime and refreshed when Trino rejects it. Leave the password blank. |
 | `externalAuthenticationTimeout` | Seconds to wait for the browser login. Defaults to `110`, below Tabularis' default 120 second plugin call timeout. |
 | `accessToken` | A JWT/OAuth2 access token sent as `Authorization: Bearer`. The Host field is stored in plain text, so prefer `authentication=token`. |
 | `authentication` | `token` sends the Password field as a bearer access token (stored like a password). `password` and `external` are also accepted. |
 
-Token and external authentication require HTTPS, except for `localhost`
-coordinators. If the browser cannot be opened, the login URL is written to the
-plugin log and included in the timeout error.
+Transport selection is separate from certificate verification, which defaults
+to `FULL`. If the browser cannot be opened for external authentication, the
+login URL is written to the plugin log and included in the timeout error.
 
 ## Installation
 
@@ -181,13 +195,16 @@ The plugin is also listed on the
 
    | OS | Plugin directory |
    | --- | --- |
-   | **Linux** | `~/.local/share/tabularis/plugins/drivers/trino/` |
+   | **Linux** | `$XDG_DATA_HOME/tabularis/plugins/drivers/trino/` if `XDG_DATA_HOME` is absolute; otherwise `$HOME/.local/share/tabularis/plugins/drivers/trino/` |
    | **macOS** | `~/Library/Application Support/tabularis/plugins/drivers/trino/` |
    | **Windows** | `%APPDATA%\tabularis\plugins\drivers\trino\` |
 
 4. Restart Tabularis or toggle the Trino plugin off and on in Settings.
 
 For a local development build, use `just dev-install` from this repository.
+On Linux, `just dev-install` and `just uninstall` use the same directory rule
+as manual installation; an unset, empty, or relative `XDG_DATA_HOME` uses
+the `$HOME/.local/share` fallback.
 
 ## How It Works
 
@@ -204,11 +221,13 @@ using **JSON-RPC 2.0 over stdio**:
    If a gateway returns HTTP 502, 503, or 504 during submission, the plugin
    reports that the outcome is unknown instead of resubmitting the SQL. Verify
    whether the statement took effect before retrying.
-4. For a paginated request, rows outside the requested page are discarded as
-   they arrive. Once a row past the page has been read, the plugin sends
-   `DELETE` for the remaining `nextUri` and returns the page with `has_more`
-   true and `total_rows` null. Trino lists such queries as `USER_CANCELED`,
-   as it does when the Trino CLI pager is closed early.
+4. For a paginated request, rows outside the grid page are discarded after
+   decoding each HTTP page. If the plugin stops early with a `nextUri` still
+   available, it attempts a best-effort `DELETE` and returns `has_more: true`
+   and `total_rows: null`. If the HTTP response was already terminal, no
+   cleanup is needed and an exact total is available even if `has_more` is
+   true. `query_info.state` is the last state observed in the responses, not
+   necessarily the state Trino records after cleanup.
 
 Catalog and schema context comes from each connection/request. Catalogs map to
 Tabularis databases, and Trino metadata visibility follows the connected
@@ -226,16 +245,22 @@ The stdio transport accepts one JSON-RPC request object per line. Send each requ
 | Table and column discovery | Supported (`get_tables`, `get_columns`) |
 | View discovery | Supported, including definitions and columns |
 | SQL execution | Supported with full response paging, cancellation, and query diagnostics |
-| Grid editing and CRUD | Not supported; plugin is read-only |
-| DDL actions | Not supported |
+| Grid editing and CRUD controls | Not supported in the UI |
+| Table-management (DDL) actions | Not supported in the UI; DDL in the SQL editor depends on Trino permissions |
 | Visual EXPLAIN | Not supported |
 | List server sessions | Supported (`list_server_sessions`); active Trino queries from `system.runtime.queries`, subject to the connected user's Trino permissions |
 | Cancel server session | Supported (`cancel_server_session`); cancels an active Trino query by query ID through `system.runtime.kill_query`, subject to permission to kill that query |
 | Terminate server session | Supported (`terminate_server_session`); terminates an active Trino query by query ID through `system.runtime.kill_query`, subject to permission to kill that query |
 | Presto | Not evaluated |
 
-Server session operations target active Trino queries, not editor sessions, and the host must expose the server sessions capability. Indexes, foreign keys, and routines are not exposed by this release. Unsupported
-methods return the plugin protocol's not-implemented response.
+Server session operations target active Trino queries, not editor sessions, and the host must expose the server sessions capability.
+
+Indexes, foreign keys, and routines are not exposed by this release. The
+recognized metadata stubs `get_indexes`, `get_foreign_keys`, `get_routines`,
+and `get_routine_parameters` return successful empty arrays; the
+`get_routine_definition` stub returns a successful empty string. These
+responses do not indicate support for the corresponding metadata. Methods not
+implemented as handlers or stubs return JSON-RPC `-32601` (Method not found).
 
 ## Building from Source
 
@@ -329,6 +354,19 @@ Python 3 (`python3`), and Cargo (from the Rust toolchain). Run them with:
 echo "Warning: this reseeds the fixture and drops and recreates fixture tables and a view. Only run it against a disposable fixture."; ./scripts/e2e-fixture-test.sh
 ```
 
+Keep port `5433` unused on the test host: the runner uses that fixed port
+for a connection check expected to fail. The runner builds the debug plugin
+and looks for `target/debug/trino-plugin`; if Cargo uses a custom target
+directory, run it with matching paths, for example
+`CARGO_TARGET_DIR=/tmp/trino-build PLUGIN_BIN=/tmp/trino-build/debug/trino-plugin ./scripts/e2e-fixture-test.sh`.
+
+| Runner override | Default and behavior |
+| --- | --- |
+| `TRINO_HOST`, `TRINO_PORT`, `TRINO_USER` | `127.0.0.1`, `5432`, `tester`; connection settings for the plugin checks. |
+| `CANCEL_DELAY_SECONDS` | `1`; delay before sending the cancellation notification. |
+| `SKIP_CANCEL` | Unset; any nonempty value, even `0`, skips the cancellation check. |
+| `CONTAINER` | `trino-fixture`; Docker target for the runner's Trino CLI calls. It does not change the hard-coded `trino-fixture` target in `fixture/seed.sh`. |
+
 See [MANUAL_TEST_PLAN.md](MANUAL_TEST_PLAN.md) for app checks, including
 metadata browsing, editor and notebook queries, pagination, cancellation, and
 HTTPS/Basic authentication. Stop the fixture when finished:
@@ -363,10 +401,12 @@ Start Trino and Keycloak (Keycloak user `alice`, password `alice`):
 docker compose -f fixture/oauth/docker-compose.yaml up -d
 ```
 
-Connect with Host
+For this disposable local fixture only, connect with Host
 `https://localhost:8443?externalAuthentication=true&SSLVerification=NONE` and a
-blank username and password; the plugin opens the Keycloak login page in your
-browser. Stop it with `docker compose -f fixture/oauth/docker-compose.yaml down`.
+blank username and password. This bypasses certificate verification for the
+fixture; do not use it for real coordinators. The plugin opens the Keycloak
+login page in your browser. Stop it with
+`docker compose -f fixture/oauth/docker-compose.yaml down`.
 
 ## Start Here: Contributing
 

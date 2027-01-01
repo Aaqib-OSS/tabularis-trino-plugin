@@ -6,23 +6,28 @@ use crate::client::QueryCancellation;
 use crate::handlers;
 
 /// Non-query methods that perform blocking coordinator I/O.
-pub fn uses_coordinator_for_metadata(method: &str) -> bool {
-    matches!(
-        method,
-        "test_connection"
-            | "get_databases"
-            | "get_schemas"
-            | "get_tables"
-            | "get_columns"
-            | "get_views"
-            | "get_view_definition"
-            | "get_view_columns"
-            | "get_schema_snapshot"
-            | "get_all_columns_batch"
-            | "list_server_sessions"
-            | "cancel_server_session"
-            | "terminate_server_session"
-    )
+pub fn uses_coordinator_for_metadata(method: &str, params: &Value) -> bool {
+    is_connection_ping(method, params)
+        || matches!(
+            method,
+            "test_connection"
+                | "get_databases"
+                | "get_schemas"
+                | "get_tables"
+                | "get_columns"
+                | "get_views"
+                | "get_view_definition"
+                | "get_view_columns"
+                | "get_schema_snapshot"
+                | "get_all_columns_batch"
+                | "list_server_sessions"
+                | "cancel_server_session"
+                | "terminate_server_session"
+        )
+}
+
+fn is_connection_ping(method: &str, params: &Value) -> bool {
+    method == "ping" && params.get("params").is_some()
 }
 
 /// Parse one JSON-RPC line and return the response value (serialised
@@ -67,6 +72,9 @@ pub fn handle_line_with_cancellation(
 
     let response = match method {
         "initialize" => ok_response(id, Value::Null),
+        "ping" if is_connection_ping(method, &params) => {
+            handlers::query::test_connection(id, &params)
+        }
         "ping" => ok_response(id, Value::Null),
         "test_connection" => handlers::query::test_connection(id, &params),
 
@@ -145,9 +153,7 @@ pub fn error_response(id: Value, code: i64, message: &str) -> Value {
 }
 
 pub fn not_implemented(id: Value, method: &str) -> Value {
-    error_response(
-        id,
-        -32601,
-        &format!("method '{method}' is not implemented by this plugin yet"),
-    )
+    // Older Tabularis hosts see only the error message when deciding whether
+    // to fall back from execute_query_batch to individual queries.
+    error_response(id, -32601, &format!("Method not found: {method}"))
 }

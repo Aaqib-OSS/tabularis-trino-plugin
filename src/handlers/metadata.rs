@@ -423,16 +423,20 @@ pub fn get_schema_snapshot(id: Value, request_params: &Value) -> Value {
 }
 
 pub fn get_all_columns_batch(id: Value, request_params: &Value) -> Value {
-    let requested_tables = request_params
-        .get("tables")
-        .and_then(Value::as_array)
-        .map(|tables| {
-            tables
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        });
+    let requested_tables = match request_params.get("tables") {
+        None => None,
+        Some(tables) => {
+            let Some(tables) = tables.as_array().and_then(|tables| {
+                tables
+                    .iter()
+                    .map(|table| table.as_str().map(str::to_owned))
+                    .collect::<Option<Vec<_>>>()
+            }) else {
+                return error_response(id, -32602, "tables must be an array of table-name strings");
+            };
+            Some(tables)
+        }
+    };
     match all_columns_by_table(request_params, requested_tables.as_deref(), false) {
         Ok(tables) => ok_response(id, json!(tables)),
         Err(error) => error_response(id, error.code, &error.message),

@@ -77,13 +77,21 @@ fn main() {
             }
         };
         let method = request.get("method").and_then(serde_json::Value::as_str);
-        if method == Some("cancel") {
-            if let Some(id) = request.get("params").and_then(|params| params.get("id")) {
-                if let Some(worker) = cancellable_queries
+        if method == Some("cancel")
+            && request.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+        {
+            let target = request
+                .get("params")
+                .and_then(|params| params.get("id"))
+                .filter(|id| id.is_number() || id.is_string() || id.is_null());
+            let accepted = target.is_some_and(|id| {
+                let Some(worker) = cancellable_queries
                     .get(&id.to_string())
                     .and_then(|key| queries.get(key))
-                    .filter(|worker| worker.cancellation.mark_cancelled())
-                {
+                else {
+                    return false;
+                };
+                if worker.cancellation.mark_cancelled() {
                     let cancellation = worker.cancellation.clone();
                     let id = id.clone();
                     cancellation_workers.push(thread::spawn(move || {
@@ -91,6 +99,18 @@ fn main() {
                             eprintln!("failed to cancel Trino query {id}: {error}");
                         }
                     }));
+                }
+                true
+            });
+            // This acknowledges dispatch only, not coordinator cancellation.
+            if let Some(id) = request.get("id") {
+                let response = if target.is_some() {
+                    rpc::ok_response(id.clone(), serde_json::json!({"accepted": accepted}))
+                } else {
+                    rpc::error_response(id.clone(), -32602, "cancel requires a valid params.id")
+                };
+                if !write_response(&stdout, Some(response)) {
+                    break;
                 }
             }
             continue;
@@ -125,7 +145,9 @@ fn main() {
             continue;
         }
 
-        if method.is_some_and(rpc::uses_coordinator_for_metadata) {
+        if method
+            .is_some_and(|method| rpc::uses_coordinator_for_metadata(method, &request["params"]))
+        {
             if metadata_tx.try_send(trimmed.to_string()).is_err() {
                 // A notification has no `id` member and must never be answered,
                 // so the busy error is only for requests — `id: null` included,
