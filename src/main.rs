@@ -109,7 +109,9 @@ fn main() {
             continue;
         }
 
-        if method.is_some_and(rpc::uses_coordinator_for_metadata) {
+        if method
+            .is_some_and(|method| rpc::uses_coordinator_for_metadata(method, &request["params"]))
+        {
             if metadata_tx.try_send(trimmed.to_string()).is_err() {
                 // A notification has no `id` member and must never be answered,
                 // so the busy error is only for requests — `id: null` included,
