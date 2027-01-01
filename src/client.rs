@@ -820,6 +820,12 @@ impl Client {
         let mut result = QueryResult::default();
         let mut _active_query_guard: Option<ActiveQueryGuard> = None;
         loop {
+            // A decoded Trino error confirms the query is already terminal.
+            // Do not DELETE the previous page URL or wait for cleanup.
+            if let Some(error) = Self::query_error(&page) {
+                self.cancellation.set_next_uri(None);
+                return Err(error);
+            }
             let next_url = page
                 .get("nextUri")
                 .and_then(Value::as_str)
@@ -1150,27 +1156,27 @@ impl Client {
                 PluginError::internal(format!("Trino returned invalid JSON: {err}"))
             }
         })?;
-        let error = page.get("error").filter(|value| !value.is_null());
-        if error.is_none() {
+        if page.get("error").is_none_or(Value::is_null) {
             self.apply_session_updates(&cleared_sessions, &set_sessions)?;
         }
-        if let Some(error) = error {
-            let name = error
-                .get("errorName")
-                .and_then(Value::as_str)
-                .unwrap_or("query failed");
-            let message = error
-                .get("message")
-                .and_then(Value::as_str)
-                .unwrap_or("Trino returned an unspecified query error");
-            if name == "USER_CANCELED" {
-                return Err(Self::cancelled_error());
-            }
-            return Err(PluginError::internal(format_trino_error(
-                &page, error, name, message,
-            )));
-        }
         Ok(page)
+    }
+
+    fn query_error(page: &Value) -> Option<PluginError> {
+        let error = page.get("error").filter(|value| !value.is_null())?;
+        let name = error
+            .get("errorName")
+            .and_then(Value::as_str)
+            .unwrap_or("query failed");
+        let message = error
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("Trino returned an unspecified query error");
+        Some(if name == "USER_CANCELED" {
+            Self::cancelled_error()
+        } else {
+            PluginError::internal(format_trino_error(page, error, name, message))
+        })
     }
 
     fn unauthorized_hint(&self, headers: &reqwest::header::HeaderMap) -> &'static str {
