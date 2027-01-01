@@ -82,6 +82,27 @@ jobs:
         if: runner.os == 'Linux'
         run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked --all-targets
+      - name: Check Windows just recipes
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install just --yes --no-progress
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          just --list
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($recipe in 'build', 'release', 'dev-install') {
+            just --dry-run $recipe
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          $env:APPDATA = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
+          just dev-install
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $dest = Join-Path $env:APPDATA 'tabularis\plugins\drivers\trino'
+          foreach ($file in 'trino-plugin.exe', '.tabularium') {
+            if (!(Test-Path -LiteralPath (Join-Path $dest $file) -PathType Leaf)) {
+              throw "Development installation is missing $file"
+            }
+          }
       - name: Check HTTPS fixture setup from a clean checkout
         if: runner.os == 'Linux'
         run: |
