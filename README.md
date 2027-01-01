@@ -339,6 +339,19 @@ Python 3 (`python3`), and Cargo (from the Rust toolchain). Run them with:
 echo "Warning: this reseeds the fixture and drops and recreates fixture tables and a view. Only run it against a disposable fixture."; ./scripts/e2e-fixture-test.sh
 ```
 
+Keep port `5433` unused on the test host: the runner uses that fixed port
+for a connection check expected to fail. The runner builds the debug plugin
+and looks for `target/debug/trino-plugin`; if Cargo uses a custom target
+directory, run it with matching paths, for example
+`CARGO_TARGET_DIR=/tmp/trino-build PLUGIN_BIN=/tmp/trino-build/debug/trino-plugin ./scripts/e2e-fixture-test.sh`.
+
+| Runner override | Default and behavior |
+| --- | --- |
+| `TRINO_HOST`, `TRINO_PORT`, `TRINO_USER` | `127.0.0.1`, `5432`, `tester`; connection settings for the plugin checks. |
+| `CANCEL_DELAY_SECONDS` | `1`; delay before sending the cancellation notification. |
+| `SKIP_CANCEL` | Unset; any nonempty value, even `0`, skips the cancellation check. |
+| `CONTAINER` | `trino-fixture`; Docker target for the runner's Trino CLI calls. It does not change the hard-coded `trino-fixture` target in `fixture/seed.sh`. |
+
 See [MANUAL_TEST_PLAN.md](MANUAL_TEST_PLAN.md) for app checks, including
 metadata browsing, editor and notebook queries, pagination, cancellation, and
 HTTPS/Basic authentication. Stop the fixture when finished:
