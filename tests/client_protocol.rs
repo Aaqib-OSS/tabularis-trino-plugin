@@ -1423,6 +1423,57 @@ fn all_columns_batch_matches_individual_column_metadata_and_quotes_schema() {
 }
 
 #[test]
+fn all_columns_batch_rejects_malformed_filters_without_contacting_trino() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    for filter in [
+        json!("orders"),
+        json!(42),
+        json!(null),
+        json!([42]),
+        json!(["orders", 42]),
+    ] {
+        let mut params = batch_metadata_params(&host, "demo");
+        params["tables"] = filter;
+        let response = metadata_handler::get_all_columns_batch(json!(28), &params);
+        assert_eq!(response["id"], 28);
+        assert_eq!(response["error"]["code"], -32602, "{response}");
+    }
+    let mut params = batch_metadata_params(&host, "demo");
+    params["tables"] = json!([]);
+    let response = metadata_handler::get_all_columns_batch(json!(29), &params);
+    assert_eq!(response["result"], json!({}));
+    assert_eq!(
+        listener.accept().unwrap_err().kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+}
+
+#[test]
+fn all_columns_batch_distinguishes_multiple_tables_from_an_omitted_filter() {
+    for tables in [Some(json!(["orders", "customers"])), None] {
+        let server = MockServer::start(vec![batch_columns_response(json!([
+            ["orders", "id", "bigint", "NO", null],
+            ["customers", "name", "varchar", "NO", null]
+        ]))]);
+        let mut params = batch_metadata_params(&format!("http://{}", server.address), "demo");
+        let filtered = tables.is_some();
+        if let Some(tables) = tables {
+            params["tables"] = tables;
+        }
+        let response = metadata_handler::get_all_columns_batch(json!(30), &params);
+        assert_eq!(response["result"]["orders"][0]["name"], "id");
+        assert_eq!(response["result"]["customers"][0]["name"], "name");
+        let requests = server.finish();
+        assert_eq!(
+            requests[0].contains("table_name IN ('orders', 'customers')"),
+            filtered
+        );
+    }
+}
+
+#[test]
 fn all_columns_batch_matches_get_columns_exactly() {
     let batch_server = MockServer::start(vec![batch_columns_response(json!([
         ["O'Brien", "amount", "decimal(38, 9)", "NO", null],
