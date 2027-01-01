@@ -1829,6 +1829,61 @@ fn session_properties_persist_clear_and_remain_isolated_by_session_id() {
 }
 
 #[test]
+fn a_late_result_page_cannot_restore_released_session_properties() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = format!("http://{}", listener.local_addr().unwrap());
+    let params = session_query_params(
+        &host,
+        "released-during-get",
+        "SET SESSION query_max_run_time = '10m'",
+    );
+    let (pending_tx, pending_rx) = mpsc::channel();
+    let (release_tx, release_rx) = mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut post, _) = listener.accept().unwrap();
+        assert!(read_request(&mut post).starts_with("POST /v1/statement "));
+        write_response(
+            &mut post,
+            &MockResponse::json("POST", "/v1/statement", json!({"nextUri":"/page"})),
+        );
+        let (mut get, _) = listener.accept().unwrap();
+        assert!(read_request(&mut get).starts_with("GET /page "));
+        pending_tx.send(()).unwrap();
+        release_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        write_response(
+            &mut get,
+            &MockResponse::json("GET", "/page", json!({"data":[]}))
+                .with_header("X-Trino-Set-Session", "query_max_run_time=10m"),
+        );
+        let (mut reused, _) = listener.accept().unwrap();
+        let request = read_request(&mut reused);
+        write_response(
+            &mut reused,
+            &MockResponse::json("POST", "/v1/statement", json!({"data":[]})),
+        );
+        request
+    });
+    let old = thread::spawn(move || query_handler::execute_query(json!(1), &params));
+    pending_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    client::release_session("released-during-get").unwrap();
+    release_tx.send(()).unwrap();
+    assert!(old.join().unwrap().get("result").is_some());
+    let params = session_query_params(&host, "released-during-get", "SHOW SESSION");
+    assert!(query_handler::execute_query(json!(2), &params)
+        .get("result")
+        .is_some());
+    assert!(!server
+        .join()
+        .unwrap()
+        .to_ascii_lowercase()
+        .contains("x-trino-session:"));
+}
+
+#[test]
 fn session_properties_are_isolated_between_connections() {
     let first = MockServer::start(vec![MockResponse::json(
         "POST",

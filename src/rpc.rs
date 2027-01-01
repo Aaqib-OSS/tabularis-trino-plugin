@@ -125,6 +125,9 @@ pub fn handle_line_with_cancellation(
         "drop_index" => handlers::ddl::drop_index(id, &params),
         "drop_foreign_key" => handlers::ddl::drop_foreign_key(id, &params),
 
+        // Editor sessions are independent of Trino's active server queries.
+        "release_session" => handlers::sessions::release_session(id, &params),
+
         // Server sessions.
         "list_server_sessions" => handlers::sessions::list_server_sessions(id, &params),
         "cancel_server_session" => handlers::sessions::cancel_server_session(id, &params),

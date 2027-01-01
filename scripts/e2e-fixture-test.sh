@@ -200,24 +200,23 @@ def start_plugin():
         stderr=subprocess.DEVNULL, text=True, bufsize=1,
     )
 
-def query(proc, session_id, sql):
-    query_id = query.next_id
-    query.next_id += 1
-    request = {
-        "jsonrpc": "2.0", "id": query_id, "method": "execute_query",
-        "params": {
-            "params": connection, "query": sql,
-            "session_id": session_id,
-        },
-    }
+def call(proc, method, params):
+    query_id = call.next_id
+    call.next_id += 1
+    request = {"jsonrpc": "2.0", "id": query_id, "method": method, "params": params}
     proc.stdin.write(json.dumps(request) + "\n")
     proc.stdin.flush()
     response = json.loads(proc.stdout.readline())
     if response.get("id") != query_id or "error" in response:
-        raise RuntimeError("query failed: " + json.dumps(response))
-    return response["result"]["rows"]
+        raise RuntimeError(f"{method} failed: " + json.dumps(response))
+    return response["result"]
 
-query.next_id = 1
+def query(proc, session_id, sql):
+    return call(proc, "execute_query", {
+        "params": connection, "query": sql, "session_id": session_id,
+    })["rows"]
+
+call.next_id = 1
 property_name = "query_max_run_time"
 session_a = "fixture-session-a"
 session_b = "fixture-session-b"
@@ -238,6 +237,16 @@ try:
     query(plugin, session_a, "RESET SESSION query_max_run_time")
     if query(plugin, session_a, f"SHOW SESSION LIKE '{property_name}'")[0][1] != default_value:
         raise RuntimeError("RESET SESSION did not clear the retained property")
+
+    query(plugin, session_a, "SET SESSION query_max_run_time = '10m'")
+    query(plugin, session_b, "SET SESSION query_max_run_time = '20m'")
+    for session_id in (session_a, session_a, "unknown-fixture-session"):
+        call(plugin, "release_session", {"session_id": session_id})
+    if query(plugin, session_a, f"SHOW SESSION LIKE '{property_name}'")[0][1] != default_value:
+        raise RuntimeError("reused session inherited released properties")
+    if query(plugin, session_b, f"SHOW SESSION LIKE '{property_name}'")[0][1] != "20m":
+        raise RuntimeError("releasing a session changed another session")
+    query(plugin, session_a, "SET SESSION query_max_run_time = '10m'")
 finally:
     plugin.stdin.close()
     plugin.wait(timeout=10)
@@ -255,7 +264,7 @@ print("PASS")
 PY
 )"
 if [ "$session_result" = "PASS" ]; then
-  pass "SET, RESET, session isolation, and process-close cleanup"
+  pass "SET, RESET, session isolation, editor release, and process-close cleanup"
 else
   fail "Trino session property persistence and cleanup" "$session_result"
 fi

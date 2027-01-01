@@ -91,8 +91,9 @@ across catalogs.
 
 The plugin retains Trino session properties delivered through
 `X-Trino-Set-Session` and `X-Trino-Clear-Session` for subsequent requests that
-share the host-provided `session_id`. State is process-local and is released
-when Tabularis closes the plugin process for that connection session.
+share the host-provided `session_id`. State is process-local. When Tabularis
+releases an editor session, its retained properties are cleared without
+changing other sessions. Closing the plugin process clears all retained state.
 
 Other Trino protocol state is not retained yet: `USE` catalog/schema changes,
 role changes, prepared statements, and transaction IDs. Select catalogs and
