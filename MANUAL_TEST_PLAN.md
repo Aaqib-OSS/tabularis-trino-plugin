@@ -132,9 +132,10 @@ SELECT n FROM memory.demo.many_rows ORDER BY n
 Expected: rows in ascending order. With a grid page size of 100, page 1 starts
 at 1, page 2 starts at 101, and the last page (1000) ends at 100000. Move
 across several pages and check there are no gaps, duplicates, or out-of-order
-rows. Each page re-runs the query and only reads up to one row past the page,
-so the total page count is not shown until you reach the last page; **Next**
-stays enabled while more rows exist.
+rows. Each grid page re-runs the query. The plugin decodes whole Trino HTTP
+pages but can skip subsequent HTTP requests after finding an extra row. The
+total is known only if it reads a terminal HTTP page, which can happen before
+the last grid page. **Next** stays enabled while more rows exist.
 
 **Federated query across catalogs:**
 
@@ -158,11 +159,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":21,"method":"execute_query","params":{"para
 ```
 
 Expected: the response includes `result.query_info` with a Trino `query_id`,
-final `state` (`FINISHED`), `observed_states`, `elapsed_time_ms`, and a
-`trino_stats` object when Trino supplies statistics. The observed state list
-may skip `QUEUED` or `RUNNING` for a fast local query. This plugin returns
-diagnostics with the completed result; live progress updates in the Tabularis
-UI require host support for progress notifications.
+last observed `state` (typically `FINISHED` for this query), `observed_states`,
+`elapsed_time_ms`, and a `trino_stats` object when Trino supplies statistics.
+The observed state list may skip `QUEUED` or `RUNNING` for a fast local query.
+This plugin returns diagnostics in the query RPC response; it does not send
+live progress notifications.
 
 To check error diagnostics, replace the SQL with an intentionally invalid
 statement such as `SELECT FROM many_rows`. Expected: the JSON-RPC error message
@@ -226,10 +227,13 @@ Run from the repository root while the fixture is up:
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"execute_query","params":{"params":{"driver":"trino","host":"127.0.0.1","port":5432,"database":"memory","username":"tester","password":null,"ssl_mode":null},"schema":"demo","query":"SELECT n FROM many_rows ORDER BY n","limit":5,"offset":10}}' | python3 scripts/rpc-once.py cargo run --quiet --bin trino-plugin
 ```
 
-Expected: a JSON-RPC success response with rows `n = 11` through `n = 15`,
-`total_rows` null, `has_more` true, and `query_info.fetch_stopped_early` true.
-The plugin stops reading once row 16 shows that more rows exist, so it does
-not download the remaining 99,984 rows.
+Expected: a JSON-RPC success response with rows `n = 11` through `n = 15`
+and `has_more: true`. If the HTTP page containing row 16 is nonterminal, the
+plugin stops requesting pages, attempts cleanup using `nextUri`, and returns
+`total_rows: null` and `query_info.fetch_stopped_early: true`. If it is terminal,
+expect `total_rows: 100000` and `query_info.fetch_stopped_early: false`.
+`query_info.state` reflects the last HTTP response observed, not the eventual
+state after cleanup.
 
 Repeat with `"limit":1,"offset":18446744073709551615`. The one-based page
 would exceed the range of a 64-bit unsigned integer. Expect JSON-RPC error
