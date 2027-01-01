@@ -190,8 +190,8 @@ plugin notification (v0.26.0 or newer).
 2. In the SQL editor, run this deliberately long aggregate:
 
    ```sql
-   /* trino_plugin_manual_cancel_marker */
    SELECT sum(length(to_hex(sha256(to_utf8(CAST(a.n * b.n AS varchar))))))
+       AS trino_plugin_manual_cancel_marker
    FROM memory.demo.many_rows AS a
    CROSS JOIN memory.demo.many_rows AS b
    ```
@@ -204,11 +204,12 @@ plugin notification (v0.26.0 or newer).
    ```sql
    SELECT query_id, state, query
    FROM system.runtime.queries
-   WHERE starts_with(query, '/* trino_plugin_manual_cancel_marker */')
+   WHERE strpos(query, concat('trino_plugin_manual_', 'cancel_marker')) > 0
      AND state NOT IN ('FINISHED', 'FAILED', 'CANCELED')
    ```
 
-   The observer starts with `SELECT`, so it cannot match its own filter.
+   The observer builds the marker from two pieces, so its own SQL text
+   does not contain the full marker.
    Expected: no active row for the marked statement after cancellation.
    If it remains active, stop it from the Trino CLI using its reported query
    ID so the failed manual check does not leave work running:
