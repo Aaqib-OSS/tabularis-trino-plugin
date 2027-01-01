@@ -181,13 +181,16 @@ The plugin is also listed on the
 
    | OS | Plugin directory |
    | --- | --- |
-   | **Linux** | `~/.local/share/tabularis/plugins/drivers/trino/` |
+   | **Linux** | `$XDG_DATA_HOME/tabularis/plugins/drivers/trino/` if `XDG_DATA_HOME` is absolute; otherwise `$HOME/.local/share/tabularis/plugins/drivers/trino/` |
    | **macOS** | `~/Library/Application Support/tabularis/plugins/drivers/trino/` |
    | **Windows** | `%APPDATA%\tabularis\plugins\drivers\trino\` |
 
 4. Restart Tabularis or toggle the Trino plugin off and on in Settings.
 
 For a local development build, use `just dev-install` from this repository.
+On Linux, `just dev-install` and `just uninstall` use the same directory rule
+as manual installation; an unset, empty, or relative `XDG_DATA_HOME` uses
+the `$HOME/.local/share` fallback.
 
 ## How It Works
 
