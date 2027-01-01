@@ -70,12 +70,18 @@ fn main() {
             }
         };
         let method = request.get("method").and_then(serde_json::Value::as_str);
-        if method == Some("cancel") {
-            if let Some(id) = request.get("params").and_then(|params| params.get("id")) {
-                if let Some((cancellation, _)) = queries
-                    .get(&id.to_string())
-                    .filter(|(cancellation, _)| cancellation.mark_cancelled())
-                {
+        if method == Some("cancel")
+            && request.get("jsonrpc").and_then(serde_json::Value::as_str) == Some("2.0")
+        {
+            let target = request
+                .get("params")
+                .and_then(|params| params.get("id"))
+                .filter(|id| id.is_number() || id.is_string() || id.is_null());
+            let accepted = target.is_some_and(|id| {
+                let Some((cancellation, _)) = queries.get(&id.to_string()) else {
+                    return false;
+                };
+                if cancellation.mark_cancelled() {
                     let cancellation = cancellation.clone();
                     let id = id.clone();
                     cancellation_workers.push(thread::spawn(move || {
@@ -83,6 +89,18 @@ fn main() {
                             eprintln!("failed to cancel Trino query {id}: {error}");
                         }
                     }));
+                }
+                true
+            });
+            // This acknowledges dispatch only, not coordinator cancellation.
+            if let Some(id) = request.get("id") {
+                let response = if target.is_some() {
+                    rpc::ok_response(id.clone(), serde_json::json!({"accepted": accepted}))
+                } else {
+                    rpc::error_response(id.clone(), -32602, "cancel requires a valid params.id")
+                };
+                if !write_response(&stdout, Some(response)) {
+                    break;
                 }
             }
             continue;

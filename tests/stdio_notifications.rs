@@ -229,6 +229,67 @@ fn cancellation_notification_stays_silent() {
 }
 
 #[test]
+fn cancellation_requests_reply_once_for_each_kind_of_id() {
+    let mut run = Run::spawn();
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": 7, "params": {"id": 123}}));
+    run.send(
+        json!({"jsonrpc": "2.0", "method": "cancel", "id": "abc", "params": {"id": "unknown"}}),
+    );
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": null}));
+    let replies = run.finish();
+    assert_eq!(replies.len(), 3, "{replies:?}");
+    for (reply, id) in replies.iter().zip([json!(7), json!("abc")]) {
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["result"], json!({"accepted": false}));
+    }
+    assert_eq!(replies[2].get("id"), Some(&Value::Null));
+    assert_eq!(replies[2]["error"]["code"], -32602);
+}
+
+#[test]
+fn cancelling_an_active_query_replies_without_waiting_for_trino() {
+    let (listener, host) = coordinator();
+    let mut run = Run::spawn();
+    run.send(json!({"jsonrpc": "2.0", "method": "execute_query", "id": 1,
+        "params": {"query": "SELECT 1", "params": {"host": host}}}));
+    let mut post = accept(&listener, Duration::from_secs(5));
+    assert!(read_request(&post).starts_with("POST /v1/statement "));
+    reply(&mut post, &json!({"id": "q1", "nextUri": "/page"}));
+    drop(post);
+    let get = accept(&listener, Duration::from_secs(5));
+    assert!(read_request(&get).starts_with("GET /page "));
+
+    run.send(json!({"jsonrpc": "2.0", "method": "cancel", "id": "cancel", "params": {"id": 1}}));
+    run.send(json!({"jsonrpc": "2.0", "method": "ping", "id": "ping"}));
+    let mut delete = accept(&listener, Duration::from_secs(5));
+    assert!(read_request(&delete).starts_with("DELETE /page "));
+    let stdout = run.child.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let output = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            tx.send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .unwrap();
+        }
+    });
+    let acknowledgement = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(acknowledgement["id"], "cancel");
+    assert_eq!(acknowledgement["result"], json!({"accepted": true}));
+    assert_eq!(
+        rx.recv_timeout(Duration::from_secs(3)).unwrap()["id"],
+        "ping"
+    );
+    reply(&mut delete, &json!({}));
+    drop(delete);
+    let cancelled = rx.recv_timeout(Duration::from_secs(3)).unwrap();
+    assert_eq!(cancelled["id"], 1);
+    assert_eq!(cancelled["error"]["code"], -32800);
+    drop(run.input.take());
+    assert!(run.child.wait().unwrap().success());
+    output.join().unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
 fn invalid_json_still_produces_a_parse_error() {
     let mut run = Run::spawn();
     run.send_raw("{not json");
