@@ -269,7 +269,15 @@ pub async fn obtain_token(
     challenge: &BearerChallenge,
     timeout: Duration,
 ) -> Result<String, PluginError> {
-    let _guard = LOGIN_LOCK.lock().await;
+    let deadline = login_deadline(timeout)?;
+    let _guard = tokio::time::timeout_at(deadline.into(), LOGIN_LOCK.lock())
+        .await
+        .map_err(|_| login_timeout(timeout, ""))?;
+    // The lock and timer can both become ready on the same wake-up. Do not
+    // accept a cached token or launch the browser once the budget has expired.
+    if Instant::now() >= deadline {
+        return Err(login_timeout(timeout, ""));
+    }
     if let Some(token) = cached_token(cache_key).filter(|token| Some(token.as_str()) != rejected) {
         return Ok(token);
     }
@@ -279,22 +287,42 @@ pub async fn obtain_token(
     let opener = open_in_browser;
     #[cfg(test)]
     let opener = |_: &Url| -> Result<(), String> { Ok(()) };
-    let token = run_browser_flow(http, challenge, timeout, &opener).await?;
+    let token = run_browser_flow_until(http, challenge, timeout, deadline, &opener).await?;
     store_token(cache_key, &token);
     Ok(token)
 }
 
-/// Open the login page (if any) and poll Trino's token server until the user
-/// finishes logging in.
+fn login_deadline(timeout: Duration) -> Result<Instant, PluginError> {
+    Instant::now()
+        .checked_add(timeout)
+        .ok_or_else(|| PluginError::invalid_params("externalAuthenticationTimeout is too large"))
+}
+
+fn login_timeout(timeout: Duration, hint: &str) -> PluginError {
+    PluginError::internal(format!(
+        "timed out after {}s waiting for Trino external authentication.{hint}",
+        timeout.as_secs()
+    ))
+}
+
+#[cfg(test)]
 pub async fn run_browser_flow(
     http: &HttpClient,
     challenge: &BearerChallenge,
     timeout: Duration,
     open: &dyn Fn(&Url) -> Result<(), String>,
 ) -> Result<String, PluginError> {
-    let deadline = Instant::now()
-        .checked_add(timeout)
-        .ok_or_else(|| PluginError::invalid_params("externalAuthenticationTimeout is too large"))?;
+    run_browser_flow_until(http, challenge, timeout, login_deadline(timeout)?, open).await
+}
+
+/// Open the login page and poll using the deadline that also bounded lock acquisition.
+async fn run_browser_flow_until(
+    http: &HttpClient,
+    challenge: &BearerChallenge,
+    timeout: Duration,
+    deadline: Instant,
+    open: &dyn Fn(&Url) -> Result<(), String>,
+) -> Result<String, PluginError> {
     let mut open_failure = None;
     if let Some(redirect) = &challenge.redirect_server {
         eprintln!("Trino external authentication: open {redirect} to log in");
@@ -315,13 +343,7 @@ pub async fn run_browser_flow(
         deadline
             .checked_duration_since(Instant::now())
             .filter(|remaining| !remaining.is_zero())
-            .ok_or_else(|| {
-                PluginError::internal(format!(
-                    "timed out after {}s waiting for Trino external authentication.{}",
-                    timeout.as_secs(),
-                    login_hint()
-                ))
-            })
+            .ok_or_else(|| login_timeout(timeout, &login_hint()))
     };
 
     let mut poll_url = challenge.token_server.clone();
