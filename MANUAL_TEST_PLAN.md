@@ -190,23 +190,26 @@ plugin notification (v0.26.0 or newer).
 2. In the SQL editor, run this deliberately long aggregate:
 
    ```sql
-   SELECT count(*)
+   /* trino_plugin_manual_cancel_marker */
+   SELECT sum(length(to_hex(sha256(to_utf8(CAST(a.n * b.n AS varchar))))))
    FROM memory.demo.many_rows AS a
    CROSS JOIN memory.demo.many_rows AS b
    ```
 
 3. Let it continue until the host call timeout is reached. The editor should
-   report that the request timed out/cancelled.
-4. In another Trino client, check whether that statement is still running:
+   report that the request timed out/cancelled. If the query completes first,
+   this run is inconclusive; it did not exercise cancellation.
+4. In another Trino client, check whether that statement is still active:
 
    ```sql
    SELECT query_id, state, query
    FROM system.runtime.queries
-   WHERE query LIKE '%many_rows%'
+   WHERE starts_with(query, '/* trino_plugin_manual_cancel_marker */')
+     AND state NOT IN ('FINISHED', 'FAILED', 'CANCELED')
    ```
 
-   Expected: the cancelled aggregate is no longer listed as queued or running.
-   If it is still present, cancellation did not reach Trino.
+   The observer starts with `SELECT`, so it cannot match its own filter.
+   Expected: no active row for the marked statement after cancellation.
    If it remains active, stop it from the Trino CLI using its reported query
    ID so the failed manual check does not leave work running:
 
