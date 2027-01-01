@@ -145,9 +145,7 @@ pub fn error_response(id: Value, code: i64, message: &str) -> Value {
 }
 
 pub fn not_implemented(id: Value, method: &str) -> Value {
-    error_response(
-        id,
-        -32601,
-        &format!("method '{method}' is not implemented by this plugin yet"),
-    )
+    // Older Tabularis hosts see only the error message when deciding whether
+    // to fall back from execute_query_batch to individual queries.
+    error_response(id, -32601, &format!("Method not found: {method}"))
 }
