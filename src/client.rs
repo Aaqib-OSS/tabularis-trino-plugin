@@ -29,14 +29,23 @@ const MAX_TRANSIENT_RETRIES: usize = 5;
 const QUERY_RELEASE_RETRY_BUDGET: Duration = Duration::from_secs(2);
 const MAX_QUERY_RELEASE_RETRIES: usize = 2;
 
-/// Session properties are process-local. Tabularis keeps one plugin process
-/// alive for a connection session, so the host releasing that process also
-/// releases its retained Trino state.
-static TRINO_SESSION_PROPERTIES: OnceLock<Mutex<HashMap<SessionKey, BTreeMap<String, String>>>> =
-    OnceLock::new();
+type SessionProperties = Arc<Mutex<BTreeMap<String, String>>>;
+type SessionRegistry = Mutex<HashMap<SessionKey, SessionProperties>>;
 
-fn session_properties() -> &'static Mutex<HashMap<SessionKey, BTreeMap<String, String>>> {
+// Each client holds its session entry directly. Releasing a session detaches
+// those entries from the registry, so a late response cannot restore one.
+static TRINO_SESSION_PROPERTIES: OnceLock<SessionRegistry> = OnceLock::new();
+
+fn session_properties() -> &'static SessionRegistry {
     TRINO_SESSION_PROPERTIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub fn release_session(session_id: &str) -> Result<(), PluginError> {
+    session_properties()
+        .lock()
+        .map_err(|_| PluginError::internal("Trino session state is unavailable"))?
+        .retain(|key, _| key.session_id != session_id);
+    Ok(())
 }
 
 /// Process-wide registry of Trino `query_id`s currently executing through this
@@ -101,7 +110,7 @@ pub struct Client {
     auth_http: Option<HttpClient>,
     external_auth_timeout: Duration,
     token_cache_key: String,
-    session_key: Option<SessionKey>,
+    session: Option<SessionProperties>,
     cancellation: QueryCancellation,
 }
 
@@ -638,7 +647,7 @@ impl Client {
                 .external_authentication_timeout
                 .unwrap_or(auth::DEFAULT_EXTERNAL_AUTH_TIMEOUT),
             token_cache_key,
-            session_key: None,
+            session: None,
             cancellation,
         })
     }
@@ -654,21 +663,17 @@ impl Client {
         let mut sessions = session_properties()
             .lock()
             .map_err(|_| PluginError::internal("Trino session state is unavailable"))?;
-        sessions.entry(key.clone()).or_default();
-        self.session_key = Some(key);
+        self.session = Some(Arc::clone(sessions.entry(key).or_default()));
         Ok(())
     }
 
     fn session_header(&self) -> Result<Option<String>, PluginError> {
-        let Some(key) = self.session_key.as_ref() else {
+        let Some(session) = &self.session else {
             return Ok(None);
         };
-        let sessions = session_properties()
+        let properties = session
             .lock()
             .map_err(|_| PluginError::internal("Trino session state is unavailable"))?;
-        let Some(properties) = sessions.get(key) else {
-            return Ok(None);
-        };
         if properties.is_empty() {
             return Ok(None);
         }
@@ -682,7 +687,7 @@ impl Client {
     }
 
     fn apply_session_updates(&self, cleared: &[String], set: &[String]) -> Result<(), PluginError> {
-        let Some(key) = self.session_key.as_ref() else {
+        let Some(session) = &self.session else {
             return Ok(());
         };
         let parsed = set
@@ -703,10 +708,9 @@ impl Client {
             })
             .collect::<Result<Vec<_>, _>>()?;
 
-        let mut sessions = session_properties()
+        let mut properties = session
             .lock()
             .map_err(|_| PluginError::internal("Trino session state is unavailable"))?;
-        let properties = sessions.entry(key.clone()).or_default();
         for name in cleared {
             properties.remove(name.trim());
         }
@@ -1109,7 +1113,7 @@ impl Client {
             )));
         }
 
-        let (cleared_sessions, set_sessions) = if self.session_key.is_some() {
+        let (cleared_sessions, set_sessions) = if self.session.is_some() {
             let cleared = response
                 .headers()
                 .get_all("x-trino-clear-session")

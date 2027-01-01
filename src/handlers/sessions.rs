@@ -14,6 +14,26 @@ use crate::error::PluginError;
 use crate::models::{inner_params, ConnectionParams, ServerSession};
 use crate::rpc::{error_response, ok_response};
 
+/// Release a host editor session's retained properties without cancelling SQL.
+pub fn release_session(id: Value, params: &Value) -> Value {
+    let Some(session_id) = params
+        .get("session_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    else {
+        return error_response(
+            id,
+            -32602,
+            "release_session requires a non-empty session_id",
+        );
+    };
+    match crate::client::release_session(session_id) {
+        Ok(()) => ok_response(id, Value::Null),
+        Err(error) => error_response(id, error.code, &error.message),
+    }
+}
+
 /// Active (non-finished, non-failed) Trino queries from `system.runtime.queries`.
 pub(crate) const LIST_SESSIONS_SQL: &str = r#"
 SELECT
