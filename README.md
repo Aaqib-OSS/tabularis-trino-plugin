@@ -62,15 +62,15 @@ across catalogs.
 - **Complete results** — Follow Trino's result-page links and preserve row
   order, including when a response page contains no rows. Support requested
   result limits and offsets.
-- **Bounded paging** — A grid page keeps only its own rows. The plugin stops
-  reading once one row past the page shows that more rows exist, then releases
-  the rest of the Trino query, so opening the first 100 rows of a large result
-  does not download or buffer the whole result. Each page re-runs the SQL; the
-  total row count is reported only when Trino finished within the rows read.
-  Write statements always run to completion.
+- **Bounded paging** — Each grid page re-runs the SQL and retains only its
+  requested rows. The plugin decodes complete Trino HTTP pages, which need not
+  align with grid pages. Once an extra row proves there are more results, the
+  plugin can skip later HTTP requests. The total is known if the plugin reads
+  the terminal HTTP page; otherwise it is unknown. Write statements always
+  run to completion.
 - **Cancellation** — Send cancellation to Trino through its client protocol
   when Tabularis cancels a running query.
-- **Query diagnostics** — Return Trino's query ID, final state, states observed
+- **Query diagnostics** — Return Trino's query ID, last observed state, states observed
   while collecting pages, client elapsed time, and selected Trino timing/split
   statistics. Trino errors include the query ID, error code/type, and SQL
   location when the coordinator provides them.
@@ -214,11 +214,13 @@ using **JSON-RPC 2.0 over stdio**:
    If a gateway returns HTTP 502, 503, or 504 during submission, the plugin
    reports that the outcome is unknown instead of resubmitting the SQL. Verify
    whether the statement took effect before retrying.
-4. For a paginated request, rows outside the requested page are discarded as
-   they arrive. Once a row past the page has been read, the plugin sends
-   `DELETE` for the remaining `nextUri` and returns the page with `has_more`
-   true and `total_rows` null. Trino lists such queries as `USER_CANCELED`,
-   as it does when the Trino CLI pager is closed early.
+4. For a paginated request, rows outside the grid page are discarded after
+   decoding each HTTP page. If the plugin stops early with a `nextUri` still
+   available, it attempts a best-effort `DELETE` and returns `has_more: true`
+   and `total_rows: null`. If the HTTP response was already terminal, no
+   cleanup is needed and an exact total is available even if `has_more` is
+   true. `query_info.state` is the last state observed in the responses, not
+   necessarily the state Trino records after cleanup.
 
 Catalog and schema context comes from each connection/request. Catalogs map to
 Tabularis databases, and Trino metadata visibility follows the connected
