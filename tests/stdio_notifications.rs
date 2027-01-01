@@ -136,6 +136,22 @@ fn notifications_are_executed_silently_and_requests_get_one_reply() {
 }
 
 #[test]
+fn unsupported_batch_query_triggers_the_legacy_host_fallback() {
+    let mut run = Run::spawn();
+    run.send(json!({"jsonrpc": "2.0", "method": "execute_query_batch"}));
+    run.send(json!({"jsonrpc": "2.0", "method": "execute_query_batch", "id": 1}));
+
+    let replies = run.finish();
+    assert_eq!(replies.len(), 1, "unexpected replies: {replies:?}");
+    assert_eq!(replies[0]["id"], json!(1));
+    assert_eq!(replies[0]["error"]["code"], json!(-32601));
+    assert_eq!(
+        replies[0]["error"]["message"],
+        "Method not found: execute_query_batch"
+    );
+}
+
+#[test]
 fn non_string_methods_are_not_notifications() {
     let mut run = Run::spawn();
     let methods = [json!(null), json!(42), json!(false), json!([]), json!({})];
