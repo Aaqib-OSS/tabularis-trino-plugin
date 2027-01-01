@@ -2018,6 +2018,50 @@ fn a_result_page_404_after_delete_is_reported_as_cancellation() {
 
 #[test]
 fn failed_cancellation_does_not_mask_a_result_fetch_error() {
+    let error = query_with_rejected_cancellation(
+        MockResponse::raw("GET", "/page", 500, "Server Error", "fetch failed"),
+        true,
+    )
+    .unwrap_err();
+    assert_eq!(error.code, -32603);
+    assert!(error.message.contains("fetch failed"), "{error}");
+}
+
+#[test]
+fn failed_cancellation_preserves_completed_rows_and_update_counts() {
+    let rows = query_with_rejected_cancellation(
+        MockResponse::json(
+            "GET",
+            "/page",
+            json!({
+                "id":"q", "stats":{"state":"FINISHED"}, "data":[[1]]
+            }),
+        ),
+        false,
+    )
+    .unwrap();
+    assert_eq!(rows.rows, [json!([1])]);
+    assert_eq!(rows.query_state.as_deref(), Some("FINISHED"));
+
+    let update = query_with_rejected_cancellation(
+        MockResponse::json(
+            "GET",
+            "/page",
+            json!({
+                "id":"q", "stats":{"state":"FINISHED"}, "updateType":"INSERT", "updateCount":1
+            }),
+        ),
+        false,
+    )
+    .unwrap();
+    assert_eq!(update.update_count, Some(1));
+    assert_eq!(update.query_state.as_deref(), Some("FINISHED"));
+}
+
+fn query_with_rejected_cancellation(
+    page_response: MockResponse,
+    expect_cleanup: bool,
+) -> Result<client::QueryResult, error::PluginError> {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
     let (get_started_tx, get_started_rx) = mpsc::channel();
@@ -2041,17 +2085,16 @@ fn failed_cancellation_does_not_mask_a_result_fetch_error() {
             &MockResponse::raw("DELETE", "/page", 403, "Forbidden", ""),
         );
         release_rx.recv_timeout(timeout).unwrap();
-        write_response(
-            &mut page,
-            &MockResponse::raw("GET", "/page", 500, "Server Error", "fetch failed"),
-        );
+        write_response(&mut page, &page_response);
 
-        let (mut cleanup, _) = listener.accept().unwrap();
-        assert!(read_request(&mut cleanup).starts_with("DELETE /page "));
-        write_response(
-            &mut cleanup,
-            &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
-        );
+        if expect_cleanup {
+            let (mut cleanup, _) = listener.accept().unwrap();
+            assert!(read_request(&mut cleanup).starts_with("DELETE /page "));
+            write_response(
+                &mut cleanup,
+                &MockResponse::raw("DELETE", "/page", 204, "No Content", ""),
+            );
+        }
     });
 
     let cancellation = QueryCancellation::default();
@@ -2068,10 +2111,9 @@ fn failed_cancellation_does_not_mask_a_result_fetch_error() {
         .message
         .contains("HTTP 403"));
     release_tx.send(()).unwrap();
-    let error = worker.join().unwrap().unwrap_err();
-    assert_eq!(error.code, -32603);
-    assert!(error.message.contains("fetch failed"), "{error}");
+    let result = worker.join().unwrap();
     server.join().unwrap();
+    result
 }
 
 fn successful_result_page() -> MockResponse {
@@ -2155,6 +2197,24 @@ fn assert_cancellation_reaches_trino(window: Option<RowWindow>, page_response: M
 
 #[test]
 fn cancellation_during_statement_submission_cancels_after_trino_returns_next_uri() {
+    let error = query_cancelled_during_submission(json!({"nextUri": "/v1/statement/q/1"}))
+        .expect_err("acknowledged cancellation should not return results");
+    assert_eq!(error.code, -32800);
+    assert_eq!(error.message, "query cancelled");
+}
+
+#[test]
+fn cancellation_during_statement_submission_preserves_a_terminal_response() {
+    let result = query_cancelled_during_submission(json!({
+        "id":"q", "stats":{"state":"FINISHED"}, "data":[[1]]
+    }))
+    .expect("terminal submission response should be preserved");
+    assert_eq!(result.rows, [json!([1])]);
+}
+
+fn query_cancelled_during_submission(
+    page: Value,
+) -> Result<client::QueryResult, error::PluginError> {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind cancellation server");
     let address = listener.local_addr().expect("server address").to_string();
     let (submit_started_tx, submit_started_rx) = mpsc::channel();
@@ -2169,21 +2229,20 @@ fn cancellation_during_statement_submission_cancels_after_trino_returns_next_uri
         cancel_requested_rx
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("cancellation should be requested during submission");
+        let has_next_uri = page.get("nextUri").is_some();
         write_response(
             &mut submit,
-            &MockResponse::json(
-                "POST",
-                "/v1/statement",
-                json!({"nextUri": "/v1/statement/q/1"}),
-            ),
+            &MockResponse::json("POST", "/v1/statement", page),
         );
 
-        let (mut cancel, _) = listener.accept().expect("accept cancellation");
-        assert!(read_request(&mut cancel).starts_with("DELETE /v1/statement/q/1 "));
-        write_response(
-            &mut cancel,
-            &MockResponse::raw("DELETE", "/v1/statement/q/1", 204, "No Content", ""),
-        );
+        if has_next_uri {
+            let (mut cancel, _) = listener.accept().expect("accept cancellation");
+            assert!(read_request(&mut cancel).starts_with("DELETE /v1/statement/q/1 "));
+            write_response(
+                &mut cancel,
+                &MockResponse::raw("DELETE", "/v1/statement/q/1", 204, "No Content", ""),
+            );
+        }
     });
 
     let cancellation = QueryCancellation::default();
@@ -2214,15 +2273,7 @@ fn cancellation_during_statement_submission_cancels_after_trino_returns_next_uri
         .send(())
         .expect("release the statement response");
     server.join().expect("cancellation server completes");
-    let error = query
-        .join()
-        .expect("query worker completes")
-        .expect_err("cancelled query should not return results");
-    assert_eq!(
-        error.code, -32800,
-        "unexpected cancellation response: {error}"
-    );
-    assert_eq!(error.message, "query cancelled");
+    query.join().expect("query worker completes")
 }
 
 #[test]

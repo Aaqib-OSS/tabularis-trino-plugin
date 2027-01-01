@@ -819,6 +819,7 @@ impl Client {
         })?;
         let mut result = QueryResult::default();
         let mut _active_query_guard: Option<ActiveQueryGuard> = None;
+        let mut first_page = true;
         loop {
             let next_url = page
                 .get("nextUri")
@@ -826,8 +827,17 @@ impl Client {
                 .map(|next_uri| self.validate_next_uri(next_uri))
                 .transpose()?;
             self.cancellation.set_next_uri(next_url.clone());
-            if self.cancellation.is_cancelled() {
-                self.cancel_query()?;
+            if first_page && next_url.is_some() && self.cancellation.is_cancelled() {
+                // A cancel sent while the POST was in flight may not have
+                // had a URL to delete. Try now that Trino has supplied one.
+                if let Err(error) = self.cancellation.delete_current_query() {
+                    eprintln!("failed to cancel the newly submitted Trino query: {error}");
+                }
+            }
+            first_page = false;
+            // A request is only intent. If DELETE was rejected, or Trino
+            // completed the submission without a nextUri, keep its result.
+            if self.cancellation.is_acknowledged() {
                 return Err(Self::cancelled_error());
             }
             self.collect_page(&page, &mut result, window)?;
