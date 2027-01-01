@@ -390,6 +390,59 @@ fn external_authentication_runs_the_browser_flow_and_caches_the_token() {
 }
 
 #[tokio::test]
+async fn external_authentication_timeout_includes_waiting_for_the_login_lock() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let (poll_seen_tx, poll_seen_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        assert!(read_request(&mut stream).starts_with("GET /token "));
+        poll_seen_tx.send(()).unwrap();
+        release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let body = r#"{"token":"queue-test-token"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    let http = reqwest::Client::new();
+    let key = format!("queue-test-{address}");
+    let challenge = auth::BearerChallenge {
+        redirect_server: None,
+        token_server: format!("http://{address}/token").parse().unwrap(),
+    };
+    let leader = auth::obtain_token(&http, &key, None, &challenge, Duration::from_secs(10));
+    let queued = async {
+        poll_seen_rx.await.unwrap();
+        let result = tokio::time::timeout(
+            Duration::from_secs(2),
+            auth::obtain_token(&http, &key, None, &challenge, Duration::from_millis(150)),
+        )
+        .await;
+        release_tx.send(()).unwrap();
+        result
+    };
+    let (leader, queued) = tokio::join!(leader, queued);
+    let error = queued
+        .expect("queued login must honor its own budget")
+        .unwrap_err();
+    assert!(error
+        .message
+        .contains("waiting for Trino external authentication"));
+    assert_eq!(leader.unwrap(), "queue-test-token");
+    server.join().unwrap();
+    assert_eq!(
+        auth::obtain_token(&http, &key, None, &challenge, Duration::from_secs(2))
+            .await
+            .unwrap(),
+        "queue-test-token"
+    );
+}
+
+#[tokio::test]
 async fn external_authentication_rejects_a_token_received_after_the_deadline() {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock server");
     let address = listener.local_addr().expect("server address");
