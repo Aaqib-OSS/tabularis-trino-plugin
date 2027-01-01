@@ -785,6 +785,7 @@ impl Client {
                         .post(self.endpoint.clone())
                         .header("X-Trino-Source", "Tabularis")
                         .header("X-Trino-Client-Info", "Tabularis Trino plugin")
+                        .header("X-Trino-Client-Capabilities", "PARAMETRIC_DATETIME")
                         .header("Content-Type", "text/plain; charset=utf-8")
                         .body(sql.to_string());
                     if let Some(session) = session_header.as_deref() {

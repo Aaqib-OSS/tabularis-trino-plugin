@@ -247,6 +247,34 @@ fn collects_ordered_pages_even_when_the_first_page_is_empty() {
 }
 
 #[test]
+fn advertises_and_preserves_parametric_datetime_values() {
+    let row = json!([
+        "12:34:56.123456",
+        "2026-04-05 12:34:56.123456",
+        "12:34:56.123456789012 +05:30",
+        "2026-04-05 12:34:56.123456789012 UTC"
+    ]);
+    let server = MockServer::start(vec![MockResponse::json(
+        "POST",
+        "/v1/statement",
+        json!({
+            "columns": [
+                {"name":"t", "type":"time(6)"},
+                {"name":"ts", "type":"timestamp(6)"},
+                {"name":"tz", "type":"time(12) with time zone"},
+                {"name":"tsz", "type":"timestamp(12) with time zone"}
+            ],
+            "data": [row]
+        }),
+    )]);
+    let result = server.client().run_query("SELECT temporal_values").unwrap();
+    assert_eq!(result.rows, [row]);
+    assert!(server.finish()[0]
+        .to_ascii_lowercase()
+        .contains("x-trino-client-capabilities: parametric_datetime\r\n"));
+}
+
+#[test]
 fn query_values_preserve_decimal_and_large_integer_precision_in_nested_types() {
     let body = r#"{
         "columns": [
