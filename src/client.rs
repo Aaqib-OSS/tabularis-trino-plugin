@@ -49,13 +49,20 @@ pub fn release_session(session_id: &str) -> Result<(), PluginError> {
 }
 
 /// Process-wide registry of Trino `query_id`s currently executing through this
-/// plugin process, keyed by coordinator statement endpoint. Used by
-/// `list_server_sessions` to mark sibling in-flight Tabularis queries with
-/// `is_current: true`.
-static ACTIVE_QUERIES: OnceLock<Mutex<HashMap<String, HashSet<String>>>> = OnceLock::new();
+/// plugin process, keyed by coordinator statement endpoint, plus active
+/// `list_server_sessions` observers that capture every ID registered during
+/// discovery (even if the sibling finishes before listing completes).
+#[derive(Default)]
+struct ActiveQueryRegistry {
+    active: HashMap<String, HashSet<String>>,
+    next_observer_id: u64,
+    observers: HashMap<String, HashMap<u64, HashSet<String>>>,
+}
 
-fn active_queries() -> &'static Mutex<HashMap<String, HashSet<String>>> {
-    ACTIVE_QUERIES.get_or_init(|| Mutex::new(HashMap::new()))
+static ACTIVE_QUERIES: OnceLock<Mutex<ActiveQueryRegistry>> = OnceLock::new();
+
+fn active_queries() -> &'static Mutex<ActiveQueryRegistry> {
+    ACTIVE_QUERIES.get_or_init(|| Mutex::new(ActiveQueryRegistry::default()))
 }
 
 struct ActiveQueryGuard {
@@ -65,10 +72,16 @@ struct ActiveQueryGuard {
 
 impl ActiveQueryGuard {
     fn register(endpoint: &str, query_id: &str) -> Self {
-        if let Ok(mut map) = active_queries().lock() {
-            map.entry(endpoint.to_string())
+        if let Ok(mut reg) = active_queries().lock() {
+            reg.active
+                .entry(endpoint.to_string())
                 .or_default()
                 .insert(query_id.to_string());
+            if let Some(observers) = reg.observers.get_mut(endpoint) {
+                for seen in observers.values_mut() {
+                    seen.insert(query_id.to_string());
+                }
+            }
         }
         Self {
             endpoint: endpoint.to_string(),
@@ -79,15 +92,75 @@ impl ActiveQueryGuard {
 
 impl Drop for ActiveQueryGuard {
     fn drop(&mut self) {
-        if let Ok(mut map) = active_queries().lock() {
-            if let Some(ids) = map.get_mut(&self.endpoint) {
+        if let Ok(mut reg) = active_queries().lock() {
+            if let Some(ids) = reg.active.get_mut(&self.endpoint) {
                 ids.remove(&self.query_id);
                 if ids.is_empty() {
-                    map.remove(&self.endpoint);
+                    reg.active.remove(&self.endpoint);
                 }
             }
         }
     }
+}
+
+/// Scoped observer that collects every Trino `query_id` active on `endpoint` at
+/// creation time or registered before `finish()` (or drop). Completed queries
+/// are never retained after all overlapping discoveries finish.
+pub struct SessionDiscoveryGuard {
+    endpoint: String,
+    observer_id: u64,
+    finished: bool,
+}
+
+impl SessionDiscoveryGuard {
+    fn start(endpoint: &str) -> Self {
+        let observer_id = if let Ok(mut reg) = active_queries().lock() {
+            let id = reg.next_observer_id;
+            reg.next_observer_id = reg.next_observer_id.wrapping_add(1);
+            let initial = reg.active.get(endpoint).cloned().unwrap_or_default();
+            reg.observers
+                .entry(endpoint.to_string())
+                .or_default()
+                .insert(id, initial);
+            id
+        } else {
+            0
+        };
+        Self {
+            endpoint: endpoint.to_string(),
+            observer_id,
+            finished: false,
+        }
+    }
+
+    pub fn finish(mut self) -> Vec<String> {
+        self.finished = true;
+        take_discovery_observer(&self.endpoint, self.observer_id)
+            .into_iter()
+            .collect()
+    }
+}
+
+impl Drop for SessionDiscoveryGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            let _ = take_discovery_observer(&self.endpoint, self.observer_id);
+        }
+    }
+}
+
+fn take_discovery_observer(endpoint: &str, observer_id: u64) -> HashSet<String> {
+    let Ok(mut reg) = active_queries().lock() else {
+        return HashSet::new();
+    };
+    let Some(observers) = reg.observers.get_mut(endpoint) else {
+        return HashSet::new();
+    };
+    let seen = observers.remove(&observer_id).unwrap_or_default();
+    if observers.is_empty() {
+        reg.observers.remove(endpoint);
+    }
+    seen
 }
 
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
@@ -725,15 +798,10 @@ impl Client {
         self.cancellation = cancellation;
     }
 
-    /// Return the Trino `query_id`s currently in flight on this plugin process
-    /// for the same coordinator endpoint.
-    pub fn active_query_ids(&self) -> Vec<String> {
-        let Ok(map) = active_queries().lock() else {
-            return Vec::new();
-        };
-        map.get(self.endpoint.as_str())
-            .map(|ids| ids.iter().cloned().collect())
-            .unwrap_or_default()
+    /// Start tracking every Trino `query_id` owned by this plugin process on
+    /// the same coordinator endpoint for the duration of a session discovery.
+    pub fn begin_session_discovery(&self) -> SessionDiscoveryGuard {
+        SessionDiscoveryGuard::start(self.endpoint.as_str())
     }
 
     /// Submit SQL and collect all result pages until Trino removes `nextUri`.

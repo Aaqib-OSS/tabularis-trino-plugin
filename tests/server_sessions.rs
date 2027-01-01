@@ -278,3 +278,202 @@ fn run_session_round_trip(start_during_listing: bool) {
         "query_id => '20261219_154500_00003_external', message => 'Terminated from Tabularis'"
     )));
 }
+
+#[test]
+fn marks_sibling_started_and_finished_between_listing_pages_as_current() {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base = format!("http://{addr}");
+
+    let (observer_page1_requested_tx, observer_page1_requested_rx) = std::sync::mpsc::channel();
+    let (observer_page2_requested_tx, observer_page2_requested_rx) = std::sync::mpsc::channel();
+    let (sibling_held_tx, sibling_held_rx) = std::sync::mpsc::channel();
+    let (release_sibling_tx, release_sibling_rx) = std::sync::mpsc::channel();
+    let (sibling_finished_tx, sibling_finished_rx) = std::sync::mpsc::channel();
+
+    let sibling_held_rx = Arc::new(Mutex::new(sibling_held_rx));
+    let release_sibling_rx = Arc::new(Mutex::new(release_sibling_rx));
+    let sibling_finished_rx = Arc::new(Mutex::new(sibling_finished_rx));
+
+    let server = thread::spawn(move || {
+        // 5 requests: observer POST, sibling POST, observer page 2 GET,
+        // sibling GET, observer page 3 GET.
+        let mut handles = Vec::new();
+        for _ in 0..5 {
+            let (mut stream, _) = listener.accept().unwrap();
+            let base = base.clone();
+            let observer_page1_requested_tx = observer_page1_requested_tx.clone();
+            let observer_page2_requested_tx = observer_page2_requested_tx.clone();
+            let sibling_held_tx = sibling_held_tx.clone();
+            let sibling_held_rx = sibling_held_rx.clone();
+            let release_sibling_rx = release_sibling_rx.clone();
+            let sibling_finished_rx = sibling_finished_rx.clone();
+            handles.push(thread::spawn(move || {
+                let (method, path, body) = read_http_request(&mut stream);
+                if method == "POST" && path == "/v1/statement" {
+                    if body.contains("system.runtime.queries") {
+                        // Return observer page 1 with a nextUri, then hold page 2
+                        // until the sibling query has registered its query ID.
+                        write_json_response(
+                            &mut stream,
+                            &json!({
+                                "id": "20261219_154500_00010_observer",
+                                "nextUri": format!("{base}/v1/statement/observer/2"),
+                                "stats": { "state": "RUNNING" }
+                            }),
+                        );
+                    } else if body.contains("SELECT 2") {
+                        write_json_response(
+                            &mut stream,
+                            &json!({
+                                "id": "20261219_154500_00011_sibling",
+                                "nextUri": format!("{base}/v1/statement/sibling/2"),
+                                "stats": { "state": "RUNNING" }
+                            }),
+                        );
+                    } else {
+                        panic!("unexpected SQL: {body}");
+                    }
+                } else if method == "GET" && path == "/v1/statement/observer/2" {
+                    observer_page1_requested_tx.send(()).unwrap();
+                    // Wait until sibling has registered its active query ID.
+                    sibling_held_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    write_json_response(
+                        &mut stream,
+                        &json!({
+                            "id": "20261219_154500_00010_observer",
+                            "columns": [
+                                {"name": "query_id", "type": "varchar"},
+                                {"name": "user", "type": "varchar"},
+                                {"name": "source", "type": "varchar"},
+                                {"name": "state", "type": "varchar"},
+                                {"name": "duration_ms", "type": "bigint"},
+                                {"name": "query", "type": "varchar"}
+                            ],
+                            "data": [
+                                ["20261219_154500_00010_observer", "tester", "Tabularis", "RUNNING", 5, "SELECT ... FROM system.runtime.queries"],
+                                ["20261219_154500_00011_sibling", "tester", "Tabularis", "RUNNING", 11, "SELECT 2"],
+                                ["20261219_154500_00012_external", "bob", "trino-cli", "RUNNING", 90, "SELECT 3"]
+                            ],
+                            "nextUri": format!("{base}/v1/statement/observer/3"),
+                            "stats": { "state": "RUNNING" }
+                        }),
+                    );
+                } else if method == "GET" && path == "/v1/statement/sibling/2" {
+                    sibling_held_tx.send(()).unwrap();
+                    release_sibling_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    write_json_response(
+                        &mut stream,
+                        &json!({
+                            "id": "20261219_154500_00011_sibling",
+                            "columns": [{"name": "_col0", "type": "integer"}],
+                            "data": [[2]],
+                            "stats": { "state": "FINISHED" }
+                        }),
+                    );
+                } else if method == "GET" && path == "/v1/statement/observer/3" {
+                    observer_page2_requested_tx.send(()).unwrap();
+                    // Wait until the sibling RPC has completely finished and
+                    // dropped its ActiveQueryGuard before ending discovery.
+                    sibling_finished_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    write_json_response(
+                        &mut stream,
+                        &json!({
+                            "id": "20261219_154500_00010_observer",
+                            "stats": { "state": "FINISHED" }
+                        }),
+                    );
+                } else {
+                    panic!("unexpected HTTP request: {method} {path}");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+    });
+
+    let conn_params = json!({
+        "driver": "trino",
+        "host": "127.0.0.1",
+        "port": addr.port(),
+        "username": "tester",
+        "ssl_mode": "disable"
+    });
+
+    let list_params = conn_params.clone();
+    let lister = thread::spawn(move || {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "list_server_sessions",
+            "params": { "params": list_params }
+        });
+        rpc::handle_line(&req.to_string()).expect("list_server_sessions response")
+    });
+
+    // Wait until observer is paused on page 2, then run and complete sibling.
+    observer_page1_requested_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let sibling_params = conn_params.clone();
+    let sibling = thread::spawn(move || {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "execute_query",
+            "params": {
+                "params": sibling_params,
+                "query": "SELECT 2"
+            }
+        });
+        let resp = rpc::handle_line(&req.to_string()).expect("execute_query response");
+        assert!(resp.get("result").is_some(), "sibling failed: {resp}");
+    });
+
+    observer_page2_requested_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+    release_sibling_tx.send(()).unwrap();
+    sibling.join().unwrap();
+    sibling_finished_tx.send(()).unwrap();
+
+    let list_resp = lister.join().unwrap();
+    server.join().unwrap();
+
+    let rows = list_resp["result"]
+        .as_array()
+        .expect("list_server_sessions result array");
+    assert_eq!(rows.len(), 2, "observer must be excluded: {rows:?}");
+
+    let sibling_row = rows
+        .iter()
+        .find(|r| r["id"] == "20261219_154500_00011_sibling")
+        .expect("sibling row present");
+    assert_eq!(
+        sibling_row["is_current"], true,
+        "sibling row: {sibling_row}"
+    );
+
+    let external_row = rows
+        .iter()
+        .find(|r| r["id"] == "20261219_154500_00012_external")
+        .expect("external row present");
+    assert_eq!(
+        external_row["is_current"], false,
+        "external row: {external_row}"
+    );
+}
