@@ -2,10 +2,12 @@
 
 ## Verification record
 
-**Status: Passed, user-reported on 2026-10-14.** The user confirmed completing
-all manual steps below, including query cancellation and the optional direct
-JSON-RPC offset check. Tabularis version, OS, and Trino image tag were not
-provided, so this record does not claim coverage for other environments.
+**Historical status: v0.1.3 passed, user-reported on 2026-10-14.**
+[PR #11](https://github.com/TabularisDB/tabularis-trino-plugin/pull/11)
+records the checks in the checklist at that time, including query cancellation
+and the original direct JSON-RPC offset check. Later additions, such as the
+maximum-offset check, are not covered by that run. Tabularis version, OS, and
+Trino image tag were not recorded.
 
 Use this checklist to verify the external Trino plugin in the Tabularis app
 against the repository's local Docker fixture. The fixture exposes Trino's
@@ -132,9 +134,10 @@ SELECT n FROM memory.demo.many_rows ORDER BY n
 Expected: rows in ascending order. With a grid page size of 100, page 1 starts
 at 1, page 2 starts at 101, and the last page (1000) ends at 100000. Move
 across several pages and check there are no gaps, duplicates, or out-of-order
-rows. Each page re-runs the query and only reads up to one row past the page,
-so the total page count is not shown until you reach the last page; **Next**
-stays enabled while more rows exist.
+rows. Each grid page re-runs the query. The plugin decodes whole Trino HTTP
+pages but can skip subsequent HTTP requests after finding an extra row. The
+total is known only if it reads a terminal HTTP page, which can happen before
+the last grid page. **Next** stays enabled while more rows exist.
 
 **Federated query across catalogs:**
 
@@ -158,11 +161,11 @@ printf '%s\n' '{"jsonrpc":"2.0","id":21,"method":"execute_query","params":{"para
 ```
 
 Expected: the response includes `result.query_info` with a Trino `query_id`,
-final `state` (`FINISHED`), `observed_states`, `elapsed_time_ms`, and a
-`trino_stats` object when Trino supplies statistics. The observed state list
-may skip `QUEUED` or `RUNNING` for a fast local query. This plugin returns
-diagnostics with the completed result; live progress updates in the Tabularis
-UI require host support for progress notifications.
+last observed `state` (typically `FINISHED` for this query), `observed_states`,
+`elapsed_time_ms`, and a `trino_stats` object when Trino supplies statistics.
+The observed state list may skip `QUEUED` or `RUNNING` for a fast local query.
+This plugin returns diagnostics in the query RPC response; it does not send
+live progress notifications.
 
 To check error diagnostics, replace the SQL with an intentionally invalid
 statement such as `SELECT FROM many_rows`. Expected: the JSON-RPC error message
@@ -190,23 +193,27 @@ plugin notification (v0.26.0 or newer).
 2. In the SQL editor, run this deliberately long aggregate:
 
    ```sql
-   SELECT count(*)
+   SELECT sum(length(to_hex(sha256(to_utf8(CAST(a.n * b.n AS varchar))))))
+       AS trino_plugin_manual_cancel_marker
    FROM memory.demo.many_rows AS a
    CROSS JOIN memory.demo.many_rows AS b
    ```
 
 3. Let it continue until the host call timeout is reached. The editor should
-   report that the request timed out/cancelled.
-4. In another Trino client, check whether that statement is still running:
+   report that the request timed out/cancelled. If the query completes first,
+   this run is inconclusive; it did not exercise cancellation.
+4. In another Trino client, check whether that statement is still active:
 
    ```sql
    SELECT query_id, state, query
    FROM system.runtime.queries
-   WHERE query LIKE '%many_rows%'
+   WHERE strpos(query, concat('trino_plugin_manual_', 'cancel_marker')) > 0
+     AND state NOT IN ('FINISHED', 'FAILED', 'CANCELED')
    ```
 
-   Expected: the cancelled aggregate is no longer listed as queued or running.
-   If it is still present, cancellation did not reach Trino.
+   The observer builds the marker from two pieces, so its own SQL text
+   does not contain the full marker.
+   Expected: no active row for the marked statement after cancellation.
    If it remains active, stop it from the Trino CLI using its reported query
    ID so the failed manual check does not leave work running:
 
@@ -226,10 +233,13 @@ Run from the repository root while the fixture is up:
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"execute_query","params":{"params":{"driver":"trino","host":"127.0.0.1","port":5432,"database":"memory","username":"tester","password":null,"ssl_mode":null},"schema":"demo","query":"SELECT n FROM many_rows ORDER BY n","limit":5,"offset":10}}' | python3 scripts/rpc-once.py cargo run --quiet --bin trino-plugin
 ```
 
-Expected: a JSON-RPC success response with rows `n = 11` through `n = 15`,
-`total_rows` null, `has_more` true, and `query_info.fetch_stopped_early` true.
-The plugin stops reading once row 16 shows that more rows exist, so it does
-not download the remaining 99,984 rows.
+Expected: a JSON-RPC success response with rows `n = 11` through `n = 15`
+and `has_more: true`. If the HTTP page containing row 16 is nonterminal, the
+plugin stops requesting pages, attempts cleanup using `nextUri`, and returns
+`total_rows: null` and `query_info.fetch_stopped_early: true`. If it is terminal,
+expect `total_rows: 100000` and `query_info.fetch_stopped_early: false`.
+`query_info.state` reflects the last HTTP response observed, not the eventual
+state after cleanup.
 
 Repeat with `"limit":1,"offset":18446744073709551615`. The one-based page
 would exceed the range of a 64-bit unsigned integer. Expect JSON-RPC error

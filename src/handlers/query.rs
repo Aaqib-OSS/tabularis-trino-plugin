@@ -1,7 +1,7 @@
 //! Connection and query execution.
 //!
-//! `test_connection` submits a real `SELECT 1` request. `ping` currently
-//! returns null and falls back to `test_connection` in the host if needed.
+//! `test_connection` and connection-aware `ping` submit a real `SELECT 1`.
+//! Parameterless `ping` checks only whether the plugin process is responsive.
 //!
 //! Paginated `execute_query` calls keep only the requested page. Each page
 //! request re-executes the SQL (Tabularis sends `limit`/`page` per page), and
