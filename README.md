@@ -99,8 +99,11 @@ schemas through Tabularis, use fully qualified names where needed, and do not
 rely on multi-query transaction or prepared-statement state persisting between
 plugin calls.
 
-This plugin is read-only. Grid editing, CRUD, DDL actions, and Visual
-EXPLAIN are not supported. Presto compatibility has not been evaluated.
+The plugin does not expose grid editing, table-management (DDL) actions,
+or Visual EXPLAIN in Tabularis. It still submits editor and notebook SQL to
+Trino, including statements that modify data or schema if the connected user
+has permission. Use Trino access controls to enforce read-only access.
+Presto compatibility has not been evaluated.
 
 ## Screenshots
 
@@ -238,8 +241,8 @@ The stdio transport accepts one JSON-RPC request object per line. Send each requ
 | Table and column discovery | Supported (`get_tables`, `get_columns`) |
 | View discovery | Supported, including definitions and columns |
 | SQL execution | Supported with full response paging, cancellation, and query diagnostics |
-| Grid editing and CRUD | Not supported; plugin is read-only |
-| DDL actions | Not supported |
+| Grid editing and CRUD controls | Not supported in the UI |
+| Table-management (DDL) actions | Not supported in the UI; DDL in the SQL editor depends on Trino permissions |
 | Visual EXPLAIN | Not supported |
 | List server sessions | Supported (`list_server_sessions`); active Trino queries from `system.runtime.queries`, subject to the connected user's Trino permissions |
 | Cancel server session | Supported (`cancel_server_session`); cancels an active Trino query by query ID through `system.runtime.kill_query`, subject to permission to kill that query |
