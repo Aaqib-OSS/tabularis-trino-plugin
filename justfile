@@ -17,7 +17,7 @@ release: build-ui
 test:
     cargo test
 
-# Launch the local REPL that simulates Tabularis JSON-RPC calls over stdio.
+# Preview Tabularis JSON-RPC request JSON without dispatching it.
 repl:
     cargo run --bin test_plugin
 
