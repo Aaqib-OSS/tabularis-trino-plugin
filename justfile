@@ -59,14 +59,16 @@ build-ui:
 # Build + copy binary, manifest and (if present) UI bundle into Tabularis's plugin folder.
 [linux]
 dev-install: build
-    mkdir -p ~/.local/share/tabularis/plugins/drivers/trino
-    cp target/debug/trino-plugin ~/.local/share/tabularis/plugins/drivers/trino/
-    cp .tabularium ~/.local/share/tabularis/plugins/drivers/trino/
-    @if [ -f ui/dist/index.js ]; then \
-        mkdir -p ~/.local/share/tabularis/plugins/drivers/trino/ui/dist; \
-        cp ui/dist/index.js ~/.local/share/tabularis/plugins/drivers/trino/ui/dist/; \
-    fi
-    @echo "Installed to ~/.local/share/tabularis/plugins/drivers/trino"
+    @set -e; \
+    case "${XDG_DATA_HOME:-}" in /*) data_home="$XDG_DATA_HOME" ;; *) data_home="$HOME/.local/share" ;; esac; \
+    dest="$data_home/tabularis/plugins/drivers/trino"; \
+    mkdir -p "$dest"; \
+    cp target/debug/trino-plugin .tabularium "$dest/"; \
+    if [ -f ui/dist/index.js ]; then \
+        mkdir -p "$dest/ui/dist"; \
+        cp ui/dist/index.js "$dest/ui/dist/"; \
+    fi; \
+    echo "Installed to $dest"
     @echo "Restart Tabularis (or toggle the plugin in Settings) to pick up changes."
 
 [macos]
@@ -97,7 +99,8 @@ dev-install: build
 # Remove the kind-scoped development install. Manage old flat copies in Settings.
 [linux]
 uninstall:
-    rm -rf ~/.local/share/tabularis/plugins/drivers/trino
+    @case "${XDG_DATA_HOME:-}" in /*) data_home="$XDG_DATA_HOME" ;; *) data_home="$HOME/.local/share" ;; esac; \
+    rm -rf -- "$data_home/tabularis/plugins/drivers/trino"
 
 [macos]
 uninstall:
