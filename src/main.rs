@@ -42,8 +42,10 @@ fn main() {
             }
         }
     });
-    let (completed_tx, completed_rx) = mpsc::channel::<String>();
-    let mut queries: HashMap<String, (client::QueryCancellation, JoinHandle<()>)> = HashMap::new();
+    let (completed_tx, completed_rx) = mpsc::channel::<u64>();
+    let mut next_worker = 0_u64;
+    let mut queries = HashMap::<u64, QueryWorker>::new();
+    let mut cancellable_queries = HashMap::<String, u64>::new();
 
     let mut cancellation_workers = Vec::<JoinHandle<()>>::new();
     for line in stdin.lock().lines() {
@@ -55,8 +57,13 @@ fn main() {
 
         cancellation_workers.retain(|worker| !worker.is_finished());
         for finished in completed_rx.try_iter() {
-            if let Some((_, task)) = queries.remove(&finished) {
-                let _ = task.join();
+            if let Some(worker) = queries.remove(&finished) {
+                if let Some(id) = worker.rpc_id {
+                    if cancellable_queries.get(&id) == Some(&finished) {
+                        cancellable_queries.remove(&id);
+                    }
+                }
+                let _ = worker.task.join();
             }
         }
 
@@ -72,11 +79,12 @@ fn main() {
         let method = request.get("method").and_then(serde_json::Value::as_str);
         if method == Some("cancel") {
             if let Some(id) = request.get("params").and_then(|params| params.get("id")) {
-                if let Some((cancellation, _)) = queries
+                if let Some(worker) = cancellable_queries
                     .get(&id.to_string())
-                    .filter(|(cancellation, _)| cancellation.mark_cancelled())
+                    .and_then(|key| queries.get(key))
+                    .filter(|worker| worker.cancellation.mark_cancelled())
                 {
-                    let cancellation = cancellation.clone();
+                    let cancellation = worker.cancellation.clone();
                     let id = id.clone();
                     cancellation_workers.push(thread::spawn(move || {
                         if let Err(error) = cancellation.delete_current_query() {
@@ -89,11 +97,9 @@ fn main() {
         }
 
         if method == Some("execute_query") {
-            let id = request
-                .get("id")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null);
-            let key = id.to_string();
+            let rpc_id = request.get("id").map(serde_json::Value::to_string);
+            let worker_id = next_worker;
+            next_worker += 1;
             let cancellation = client::QueryCancellation::default();
             let worker_cancellation = cancellation.clone();
             let worker_stdout = Arc::clone(&stdout);
@@ -103,9 +109,19 @@ fn main() {
                 let response =
                     rpc::handle_line_with_cancellation(&request_line, Some(worker_cancellation));
                 let _ = write_response(&worker_stdout, response);
-                let _ = worker_completed.send(key);
+                let _ = worker_completed.send(worker_id);
             });
-            queries.insert(id.to_string(), (cancellation, task));
+            if let Some(id) = &rpc_id {
+                cancellable_queries.insert(id.clone(), worker_id);
+            }
+            queries.insert(
+                worker_id,
+                QueryWorker {
+                    rpc_id,
+                    cancellation,
+                    task,
+                },
+            );
             continue;
         }
 
@@ -143,11 +159,17 @@ fn main() {
     drop(metadata_tx);
     let mut workers = cancellation_workers;
     workers.push(metadata_worker);
-    for (id, (cancellation, task)) in queries {
+    for (
+        worker_id,
+        QueryWorker {
+            cancellation, task, ..
+        },
+    ) in queries
+    {
         if !task.is_finished() && cancellation.mark_cancelled() {
             workers.push(thread::spawn(move || {
                 if let Err(error) = cancellation.delete_current_query() {
-                    eprintln!("failed to cancel Trino query {id}: {error}");
+                    eprintln!("failed to cancel Trino query worker {worker_id}: {error}");
                 }
             }));
         }
@@ -165,6 +187,13 @@ fn main() {
     for worker in workers.into_iter().filter(|worker| worker.is_finished()) {
         let _ = worker.join();
     }
+}
+
+struct QueryWorker {
+    // None only for notifications; an explicit null ID is a cancellation target.
+    rpc_id: Option<String>,
+    cancellation: client::QueryCancellation,
+    task: JoinHandle<()>,
 }
 
 fn write_response(stdout: &Arc<Mutex<io::Stdout>>, response: Option<serde_json::Value>) -> bool {

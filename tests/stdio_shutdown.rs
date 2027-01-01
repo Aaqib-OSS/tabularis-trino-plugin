@@ -145,6 +145,100 @@ fn assert_bounded_query_eof(stall_delete: bool) {
     plugin.exit_within(Duration::from_secs(3));
 }
 
+fn start_pending_worker(
+    input: &mut ChildStdin,
+    listener: &TcpListener,
+    host: &str,
+    path: &str,
+    id: Option<Value>,
+) -> TcpStream {
+    let timeout = Duration::from_secs(5);
+    let mut message = json!({"jsonrpc":"2.0", "method":"execute_query",
+        "params":{"params":{"host":host}, "query":"SELECT 1"}});
+    if let Some(id) = id {
+        message["id"] = id;
+    }
+    writeln!(input, "{message}").unwrap();
+    let mut post = accept(listener, timeout);
+    assert!(read_request(&post).starts_with("POST /v1/statement "));
+    reply(
+        &mut post,
+        "200 OK",
+        &json!({"id": path, "nextUri": path}).to_string(),
+    );
+    let page = accept(listener, timeout);
+    assert!(read_request(&page).starts_with(&format!("GET {path} ")));
+    page
+}
+
+#[test]
+fn eof_cleans_up_both_overlapping_query_notifications() {
+    let (listener, host) = coordinator();
+    let (mut plugin, mut input) = Plugin::spawn(Stdio::piped());
+    let _a = start_pending_worker(&mut input, &listener, &host, "/a", None);
+    let _b = start_pending_worker(&mut input, &listener, &host, "/b", None);
+    drop(input);
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        let mut delete = accept(&listener, Duration::from_secs(5));
+        let line = read_request(&delete);
+        assert!(line.starts_with("DELETE "));
+        paths.push(line.split_whitespace().nth(1).unwrap().to_owned());
+        reply(&mut delete, "204 No Content", "");
+    }
+    paths.sort();
+    assert_eq!(paths, ["/a", "/b"]);
+    plugin.exit_within(Duration::from_secs(3));
+    assert!(BufReader::new(plugin.0.stdout.take().unwrap())
+        .lines()
+        .next()
+        .is_none());
+}
+
+#[test]
+fn completed_notifications_do_not_block_dispatch_or_replace_a_null_id() {
+    let (listener, host) = coordinator();
+    let (mut plugin, mut input) = Plugin::spawn(Stdio::piped());
+    let mut a = start_pending_worker(&mut input, &listener, &host, "/a", None);
+    let _b = start_pending_worker(&mut input, &listener, &host, "/b", Some(Value::Null));
+    let mut c = start_pending_worker(&mut input, &listener, &host, "/c", None);
+    let stdout = plugin.0.stdout.take().unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            tx.send(serde_json::from_str::<Value>(&line.unwrap()).unwrap())
+                .unwrap();
+        }
+    });
+    // Finish the third and first workers out of order while the middle one
+    // stays blocked. Neither notification may answer or own the null ID.
+    reply(&mut c, "200 OK", r#"{"id":"/c","data":[[1]]}"#);
+    reply(&mut a, "200 OK", r#"{"id":"/a","data":[[1]]}"#);
+    drop((a, c));
+    let timeout = Duration::from_secs(3);
+    for id in 10..15 {
+        request(&mut input, id, "ping", Value::Null);
+        assert_eq!(rx.recv_timeout(timeout).unwrap()["id"], id);
+        thread::sleep(Duration::from_millis(25));
+    }
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"cancel","params":{"id":null}})
+    )
+    .unwrap();
+    let mut delete = accept(&listener, timeout);
+    assert!(read_request(&delete).starts_with("DELETE /b "));
+    reply(&mut delete, "204 No Content", "");
+    let cancelled = rx.recv_timeout(timeout).unwrap();
+    assert_eq!(cancelled.get("id"), Some(&Value::Null));
+    assert_eq!(cancelled["error"]["code"], -32800);
+    drop(input);
+    plugin.exit_within(timeout);
+    reader.join().unwrap();
+    assert!(rx.try_recv().is_err());
+}
+
 #[test]
 fn eof_is_bounded_while_metadata_is_stalled_and_work_is_queued() {
     let (listener, host) = coordinator();
