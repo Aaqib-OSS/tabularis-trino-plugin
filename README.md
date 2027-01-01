@@ -147,8 +147,12 @@ Trino-specific options are appended to the Host field as a query string, using
 the Trino JDBC driver's property names:
 
 ```text
-https://trino.example.com?externalAuthentication=true&SSLVerification=NONE
+https://trino.example.com?externalAuthentication=true
 ```
+
+For a coordinator using a private CA, provide its PEM in the **CA certificate**
+field and leave full verification enabled. Use `SSLVerification=NONE` only
+for disposable local testing; it disables server certificate verification.
 
 | Option | Description |
 | --- | --- |
@@ -363,10 +367,12 @@ Start Trino and Keycloak (Keycloak user `alice`, password `alice`):
 docker compose -f fixture/oauth/docker-compose.yaml up -d
 ```
 
-Connect with Host
+For this disposable local fixture only, connect with Host
 `https://localhost:8443?externalAuthentication=true&SSLVerification=NONE` and a
-blank username and password; the plugin opens the Keycloak login page in your
-browser. Stop it with `docker compose -f fixture/oauth/docker-compose.yaml down`.
+blank username and password. This bypasses certificate verification for the
+fixture; do not use it for real coordinators. The plugin opens the Keycloak
+login page in your browser. Stop it with
+`docker compose -f fixture/oauth/docker-compose.yaml down`.
 
 ## Start Here: Contributing
 
